@@ -9,6 +9,8 @@ build = "build.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1"
+ssh2 = "0.9"
+base64 = "0.22"
 
 [dependencies.windows-sys]
 version = "0.61"
@@ -17,6 +19,7 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    "Win32_System_Time",
     "Win32_Security_Cryptography",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

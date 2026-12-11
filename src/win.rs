@@ -139,6 +139,22 @@ pub unsafe fn draw_button(item: &DRAWITEMSTRUCT, primary: bool) {
         if disabled { MUTED } else { INK }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
+pub fn time_label(seconds: u64) -> String {
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let Some(ticks) = seconds.checked_add(11_644_473_600).and_then(|s| s.checked_mul(10_000_000)) else {
+        return "—".to_string();
+    };
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    unsafe {
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&file, &mut utc) == 0 || SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0 {
+            return "—".to_string();
+        }
+        format!("{:04}-{:02}-{:02}  {:02}:{:02}", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute)
+    }
+}
+
 pub unsafe fn column(list: HWND, index: usize, label: &str, width: i32) {
     let mut title = wide(label);
     let col = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM, cx: width,

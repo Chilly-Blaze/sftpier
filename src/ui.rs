@@ -1,6 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::{config::Profiles, dialog, win::*};
+use crate::{config::{Profile, Profiles}, dialog, remote::{self, Command, Directory, Event, Worker}, win::*};
 use std::cell::RefCell;
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
@@ -17,6 +17,15 @@ const ADD: u16 = 103;
 const EDIT: u16 = 104;
 const DELETE: u16 = 105;
 const CONNECT: u16 = 106;
+const PATH: u16 = 110;
+const UP: u16 = 111;
+const REFRESH: u16 = 112;
+const BACK: u16 = 113;
+const GO: u16 = 114;
+const POLL: usize = 2;
+const REMOTE_BUTTONS: [(u16, &str, i32); 4] =
+    [(GO, "转到", 62), (UP, "↑ 上级", 76), (REFRESH, "刷新", 70), (BACK, "返回连接", 106)];
+
 const PROFILE_BUTTONS: [(u16, &str, i32); 4] =
     [(ADD, "＋ 新建连接", 120), (EDIT, "编辑", 76), (DELETE, "删除", 76), (CONNECT, "连接", 92)];
 
@@ -27,6 +36,12 @@ struct App {
     buttons: Vec<(HWND, i32)>,
     profiles: Profiles,
     filtered: Vec<usize>,
+    path: HWND,
+    remote_buttons: Vec<(HWND, i32)>,
+    directory: Option<Directory>,
+    session: Option<Worker>,
+    session_name: String,
+    busy: bool,
     normal: HFONT,
     title: HFONT,
     canvas: HBRUSH,
@@ -45,6 +60,12 @@ impl App {
             WS_EX_CLIENTEDGE, SEARCH);
         SendMessageW(search, EM_SETCUEBANNER, 1, wide("搜索名称、主机或用户名").as_ptr() as isize);
         let buttons = PROFILE_BUTTONS.iter().map(|(id, title, width)| (button(hwnd, *id, title), *width)).collect();
+        let path = child(hwnd, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32, WS_EX_CLIENTEDGE, PATH);
+        let remote_buttons = REMOTE_BUTTONS.iter().map(|(id, title, width)| {
+            let control = button(hwnd, *id, title);
+            ShowWindow(control, SW_HIDE);
+            (control, *width)
+        }).collect();
         let mut app = Self {
             list,
             status,
@@ -52,6 +73,12 @@ impl App {
             buttons,
             profiles,
             filtered: Vec::new(),
+            path,
+            remote_buttons,
+            directory: None,
+            session: None,
+            session_name: String::new(),
+            busy: false,
             normal: null_mut(),
             title: null_mut(),
             canvas: CreateSolidBrush(CANVAS),
@@ -67,7 +94,8 @@ impl App {
         set_font(self.list, normal);
         set_font(self.status, normal);
         set_font(self.search, normal);
-        for &(hwnd, _) in &self.buttons { set_font(hwnd, normal); }
+        set_font(self.path, normal);
+        for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons) { set_font(hwnd, normal); }
         DeleteObject(self.normal);
         DeleteObject(self.title);
         self.normal = normal;
@@ -82,16 +110,25 @@ impl App {
         let t = (self.entered.elapsed().as_secs_f32() / 0.16).min(1.0);
         let dy = if animations() { (s(9) as f32 * (1.0-t).powi(3)) as i32 } else { 0 };
         let mut right = rect.right - s(28);
-        for &(button, width) in self.buttons.iter().rev() {
+        let (field, buttons) = if self.directory.is_some() { (self.path, &self.remote_buttons) } else { (self.search, &self.buttons) };
+        for &(button, width) in buttons.iter().rev() {
             right -= s(width);
             MoveWindow(button, right, s(105), s(width), s(35), 1);
             right -= s(8);
         }
-        MoveWindow(self.search, s(28), s(107), (right-s(28)).max(1), s(31), 1);
+        MoveWindow(field, s(28), s(107), (right-s(28)).max(1), s(31), 1);
         MoveWindow(self.list, s(28), s(151) + dy, w, (rect.bottom - s(202)).max(1), 1);
-        SendMessageW(self.list, LVM_SETCOLUMNWIDTH, 0, (w * 36 / 100) as isize);
-        SendMessageW(self.list, LVM_SETCOLUMNWIDTH, 1, (w * 39 / 100) as isize);
-        SendMessageW(self.list, LVM_SETCOLUMNWIDTH, 2, (w * 25 / 100 - s(4)) as isize);
+        let widths = if self.directory.is_some() {
+            let time = s(176);
+            let size = s(96);
+            let kind = s(83);
+            vec![w - time - size - kind - s(19), size, kind, time]
+        } else {
+            vec![w * 36 / 100, w * 39 / 100, w * 25 / 100 - s(19)]
+        };
+        for (index, width) in widths.into_iter().enumerate() {
+            SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, width.max(75) as isize);
+        }
         MoveWindow(self.status, s(28), rect.bottom - s(42), w, s(29), 1);
         invalidate(hwnd);
     }
@@ -120,11 +157,123 @@ impl App {
     }
 
     unsafe fn selection_changed(&self) {
-        let enabled = self.profile_index().is_some();
+        let enabled = self.profile_index().is_some() && !self.busy;
+        EnableWindow(self.buttons[0].0, i32::from(!self.busy));
         for &(button, _) in &self.buttons[1..] { EnableWindow(button, i32::from(enabled)); }
+        for (index, &(button, _)) in self.remote_buttons.iter().enumerate() {
+            let root = self.directory.as_ref().is_some_and(|dir| dir.path == "/");
+            EnableWindow(button, i32::from(index == 3 || (!self.busy && !(index == 1 && root))));
+        }
+    }
+
+    unsafe fn start_connection(&mut self, profile: Profile) {
+        self.session_name = profile.name.clone();
+        self.session = Some(Worker::connect(profile, self.profiles.base.clone()));
+        self.busy = true;
+        self.selection_changed();
+        label(self.status, &format!("正在连接 {}…", self.session_name));
+    }
+
+    unsafe fn switch(&mut self, hwnd: HWND, remote_view: bool) {
+        let (profile_visibility, remote_visibility) = if remote_view { (SW_HIDE, SW_SHOW) } else { (SW_SHOW, SW_HIDE) };
+        ShowWindow(self.search, profile_visibility);
+        for &(button, _) in &self.buttons { ShowWindow(button, profile_visibility); }
+        ShowWindow(self.path, remote_visibility);
+        for &(button, _) in &self.remote_buttons { ShowWindow(button, remote_visibility); }
+        SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
+        while SendMessageW(self.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
+        let headings: &[&str] = if remote_view { &["名称", "大小", "类型", "修改时间"] } else { &["名称", "主机", "用户名"] };
+        for (index, title) in headings.iter().enumerate() {
+            column(self.list, index, title, scale(hwnd, 100));
+        }
+        self.entered = std::time::Instant::now();
+        self.layout(hwnd);
+        if animations() { SetTimer(hwnd, TIMER, 15, None); }
+        SetFocus(self.list);
+    }
+
+    unsafe fn render_directory(&self) {
+        let Some(dir) = &self.directory else { return; };
+        label(self.path, &dir.path);
+        SendMessageW(self.list, WM_SETREDRAW, 0, 0);
+        SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
+        for (index, entry) in dir.entries.iter().enumerate() {
+            let kind = if entry.dir() { "文件夹" } else if entry.file() { "文件" } else { "链接 / 特殊" };
+            let size = if entry.file() { entry.stat.size.map(bytes).unwrap_or("—".into()) } else { "—".into() };
+            let modified = entry.stat.mtime.map(time_label).unwrap_or("—".into());
+            row(self.list, index, &[&entry.name, &size, kind, &modified]);
+        }
+        SendMessageW(self.list, WM_SETREDRAW, 1, 0);
+        invalidate(self.list);
+        let skipped = if dir.skipped == 0 { String::new() } else { format!(" · {} 个名称无法显示", dir.skipped) };
+        label(self.status, &format!("已连接 · {} 个项目{skipped}", dir.entries.len()));
+        self.selection_changed();
+    }
+
+    unsafe fn poll(&mut self, hwnd: HWND) {
+        let Some(worker) = &self.session else { return; };
+        let event = match worker.events.try_recv() {
+            Ok(event) => event,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Event::Failed("SSH 会话已结束。".into()),
+        };
+        self.busy = false;
+        match event {
+            Event::Ready(dir) => {
+                self.directory = Some(dir);
+                self.switch(hwnd, true);
+                self.render_directory();
+            }
+            Event::Browsed(dir) => {
+                self.directory = Some(dir);
+                self.render_directory();
+            }
+            Event::Failed(message) => {
+                if self.directory.is_none() { self.session = None; }
+                self.selection_changed();
+                label(self.status, message.lines().next().unwrap_or("连接失败"));
+                error(hwnd, &message);
+            }
+        }
+    }
+
+    unsafe fn browse(&mut self, path: String) {
+        if self.busy || path.is_empty() || path.contains(['\\', '\0']) { return; }
+        if let Some(worker) = &self.session && worker.commands.send(Command::Browse(path)).is_ok() {
+            self.busy = true;
+            self.selection_changed();
+            label(self.status, "正在读取目录…");
+        }
     }
 
     unsafe fn command(&mut self, hwnd: HWND, id: u16) {
+        if let Some(dir) = &self.directory {
+            match id {
+                BACK => {
+                    self.session = None;
+                    self.directory = None;
+                    self.filtered.clear();
+                    self.busy = false;
+                    self.switch(hwnd, false);
+                    self.populate();
+                }
+                UP => self.browse(remote::parent(&dir.path).to_owned()),
+                REFRESH => self.browse(dir.path.clone()),
+                GO => {
+                    let input = text(self.path);
+                    if input.starts_with('/') { self.browse(input); }
+                    else { self.browse(remote::join(&dir.path, &input)); }
+                }
+                CONNECT => {
+                    if let Some(entry) = selected(self.list).first().and_then(|i| dir.entries.get(*i)) && entry.dir() {
+                        self.browse(remote::join(&dir.path, &entry.name));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.busy && id != SEARCH { return; }
         let index = self.profile_index();
         let result = match id {
             ADD | EDIT => {
@@ -143,7 +292,9 @@ impl App {
                 self.profiles.change(Some(index), None)
             }
             CONNECT => {
-                label(self.status, "连接配置已就绪。");
+                if let Some(index) = index {
+                    self.start_connection(self.profiles.items()[index].clone());
+                }
                 return;
             }
             SEARCH => { self.populate(); return; }
@@ -154,6 +305,14 @@ impl App {
             Err(e) => error(hwnd, &e.to_string()),
         }
     }
+}
+
+fn bytes(size: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = size as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 { value /= 1024.0; unit += 1; }
+    if unit == 0 { format!("{size} B") } else { format!("{value:.1} {}", UNITS[unit]) }
 }
 
 impl Drop for App {
@@ -175,6 +334,13 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         let app = Box::new(RefCell::new(App::new(hwnd, profiles.take().unwrap())));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
         SetTimer(hwnd, TIMER, 15, None);
+        SetTimer(hwnd, POLL, 45, None);
+        if let Some(port) = verify_port() {
+            let profile = Profile::new("本地验收服务器".into(), "127.0.0.1".into(), port, "fixture".into(),
+                "/".into(), zeroize::Zeroizing::new("loopback-fixture".into()), None).unwrap();
+            let cell = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>);
+            cell.borrow_mut().start_connection(profile);
+        }
         return 0;
     }
     if !data.is_null() && msg == WM_NCDESTROY {
@@ -182,7 +348,12 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         drop(Box::from_raw(data));
     } else if let Some(cell) = data.as_ref() && let Ok(mut app) = cell.try_borrow_mut() {
         match msg {
-            WM_COMMAND => { app.command(hwnd, wp as u16); return 0; }
+            WM_COMMAND => {
+                let id = wp as u16;
+                if id != SEARCH || (wp >> 16) as u32 == EN_CHANGE { app.command(hwnd, id); }
+                return 0;
+            }
+            WM_TIMER if wp == POLL => { app.poll(hwnd); return 0; }
             WM_DRAWITEM => {
                 let item = &*(lp as *const DRAWITEMSTRUCT);
                 if item.CtlType == ODT_BUTTON { draw_button(item, item.CtlID == ADD as u32 || item.CtlID == CONNECT as u32); return 1; }
@@ -244,9 +415,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 fill(dc, &paint.rcPaint, CANVAS);
                 let s = |n| scale(hwnd, n);
                 let mut title = RECT { left:s(28), top:s(22), right:s(580), bottom:s(67) };
-                paint_text(dc, &mut title, "连接与已保存连接", app.title, INK, DT_SINGLELINE | DT_VCENTER);
+                let remote = app.directory.is_some();
+                paint_text(dc, &mut title, if remote { "远程文件" } else { "连接与已保存连接" }, app.title, INK, DT_SINGLELINE | DT_VCENTER);
                 let mut subtitle = RECT { left:s(30), top:s(68), right:s(580), bottom:s(92) };
-                paint_text(dc, &mut subtitle, "SSH / SFTP", app.normal, MUTED, DT_SINGLELINE | DT_VCENTER);
+                paint_text(dc, &mut subtitle, if remote { &app.session_name } else { "SSH / SFTP" },
+                    app.normal, MUTED, DT_SINGLELINE | DT_VCENTER);
                 EndPaint(hwnd, &paint);
                 return 0;
             }
@@ -257,6 +430,12 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+fn verify_port() -> Option<u16> {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--verify-server") { return None; }
+    args.next()?.parse().ok()
+}
+
 pub fn run() -> io::Result<()> {
     unsafe {
         let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -264,7 +443,10 @@ pub fn run() -> io::Result<()> {
         InitCommonControlsEx(&controls);
         register("SftPier.Main", Some(window))?;
         dialog::register_form()?;
-        let mut profiles = Some(Profiles::open()?);
+        let mut profiles = Some(if let Some(port) = verify_port() {
+            Profiles::open_at(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".work")
+                .join(format!("verify-ui-{port}-{}", std::process::id())))?
+        } else { Profiles::open()? });
         let hwnd = CreateWindowExW(0, wide("SftPier.Main").as_ptr(), wide("轻栈 · SftPier").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 960, 660,
             null_mut(), null_mut(), instance(), (&mut profiles as *mut Option<Profiles>).cast());
@@ -276,7 +458,13 @@ pub fn run() -> io::Result<()> {
                 -1 => return Err(io::Error::last_os_error()),
                 0 => return Ok(()),
                 _ => {
-                    if IsDialogMessageW(hwnd, &msg) == 0 {
+                    if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize
+                        && GetDlgCtrlID(msg.hwnd) == PATH as i32 {
+                        PostMessageW(hwnd, WM_COMMAND, GO as usize, 0);
+                    } else if msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN as usize
+                        && GetDlgCtrlID(msg.hwnd) == LIST as i32 {
+                        PostMessageW(hwnd, WM_COMMAND, CONNECT as usize, 0);
+                    } else if IsDialogMessageW(hwnd, &msg) == 0 {
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }

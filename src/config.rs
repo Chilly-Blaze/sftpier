@@ -56,7 +56,7 @@ impl Profiles {
         Self::open_at(base)
     }
 
-    fn open_at(base: PathBuf) -> io::Result<Self> {
+    pub fn open_at(base: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&base)?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).share_mode(0)
             .open(base.join("instance.lock")).map_err(|e| {

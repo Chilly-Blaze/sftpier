@@ -2,6 +2,7 @@
 
 mod config;
 mod dialog;
+mod remote;
 mod ui;
 mod win;
 
