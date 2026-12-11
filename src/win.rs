@@ -95,6 +95,50 @@ pub unsafe fn list(parent: HWND, id: u16) -> HWND {
     list
 }
 
+pub unsafe fn selected(list: HWND) -> Vec<usize> {
+    let mut selection = Vec::new();
+    let mut index = -1isize;
+    loop {
+        index = SendMessageW(list, LVM_GETNEXTITEM, index as usize, LVNI_SELECTED as isize);
+        if index < 0 { return selection; }
+        selection.push(index as usize);
+    }
+}
+
+pub unsafe fn select(list: HWND, index: usize) {
+    let item = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        state: LVIS_SELECTED | LVIS_FOCUSED, ..Default::default() };
+    SendMessageW(list, LVM_SETITEMSTATE, index, &item as *const _ as isize);
+    SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
+}
+
+pub unsafe fn button(parent: HWND, id: u16, title: &str) -> HWND {
+    child(parent, "BUTTON", title, WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32, 0, id)
+}
+
+pub unsafe fn draw_button(item: &DRAWITEMSTRUCT, primary: bool) {
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let focused = item.itemState & ODS_FOCUS != 0;
+    let bg = if disabled { CANVAS } else if selected || focused { BLUSH }
+        else if primary { rgb(0xf8, 0xdc, 0xe4) } else { PANEL };
+    let pen = CreatePen(PS_SOLID, 1, if focused || primary { ROSE } else { BORDER });
+    let brush = CreateSolidBrush(bg);
+    let old_pen = SelectObject(item.hDC, pen);
+    let old_brush = SelectObject(item.hDC, brush);
+    let r = item.rcItem;
+    fill(item.hDC, &r, CANVAS);
+    let radius = scale(item.hwndItem, 8);
+    RoundRect(item.hDC, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(item.hDC, old_pen);
+    SelectObject(item.hDC, old_brush);
+    DeleteObject(brush);
+    DeleteObject(pen);
+    let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+    paint_text(item.hDC, &mut item.rcItem.clone(), &text(item.hwndItem), font,
+        if disabled { MUTED } else { INK }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
 pub unsafe fn column(list: HWND, index: usize, label: &str, width: i32) {
     let mut title = wide(label);
     let col = LVCOLUMNW { mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM, cx: width,

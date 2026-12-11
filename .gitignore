@@ -1,6 +1,7 @@
 /target/
 /.cargo-home/
 /.work/
+/.verify/
 /SftPier-data/
 *.local.ps1
 *.pem

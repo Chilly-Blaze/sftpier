@@ -1,0 +1,175 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use crate::{config::Profile, win::*};
+use std::{io, ptr::null_mut};
+use windows_sys::Win32::{
+    Foundation::*, Graphics::Gdi::*, UI::{Controls::{EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT, EM_SETSEL}, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+use zeroize::Zeroizing;
+
+const ACCEPT: usize = 1;
+const CANCEL: usize = 2;
+const CLASS: &str = "SftPier.Form";
+
+struct Form<'a> {
+    fields: Vec<(&'a str, String, bool)>,
+    edits: Vec<HWND>,
+    validate: &'a dyn Fn(&[HWND]) -> io::Result<()>,
+    accepted: bool,
+    font: HFONT,
+    brush: HBRUSH,
+}
+
+pub unsafe fn register_form() -> io::Result<()> {
+    register(CLASS, Some(dialog_proc))
+}
+
+pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile> {
+    let value = |f: fn(&Profile) -> &str| previous.map(f).unwrap_or_default().to_string();
+    let fields = vec![
+        ("名称", value(|p| &p.name), false),
+        ("主机 / IP", value(|p| &p.host), false),
+        ("端口", previous.map(|p| p.port).unwrap_or(22).to_string(), false),
+        ("用户名", value(|p| &p.user), false),
+        ("远程路径", previous.map(|p| p.path.as_str()).unwrap_or(".").into(), false),
+        (if previous.is_some() { "密码（留空保留）" } else { "密码" }, String::new(), true),
+    ];
+    let result = std::cell::RefCell::new(None);
+    form(owner, if previous.is_some() { "编辑连接" } else { "新建连接" }, fields, &|controls| {
+        let port = text(controls[2]).trim().parse().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "端口必须介于 1 和 65535 之间。")
+        })?;
+        let p = Profile::new(text(controls[0]).trim().into(), text(controls[1]).trim().into(), port,
+            text(controls[3]).trim().into(), text(controls[4]), Zeroizing::new(text(controls[5])), previous)?;
+        result.replace(Some(p));
+        Ok(())
+    });
+    result.into_inner()
+}
+
+pub unsafe fn form(owner: HWND, title: &str, fields: Vec<(&str, String, bool)>,
+    validate: &dyn Fn(&[HWND]) -> io::Result<()>) -> bool {
+    let mut form = Form { fields, edits: Vec::new(), validate, accepted: false, font: null_mut(),
+        brush: CreateSolidBrush(CANVAS) };
+    let s = |n| scale(owner, n);
+    let width = s(510);
+    let height = s(112 + 42 * form.fields.len() as i32);
+    let mut owner_rect = RECT::default();
+    GetWindowRect(owner, &mut owner_rect);
+    let hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        wide(CLASS).as_ptr(), wide(title).as_ptr(), WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        (owner_rect.left + owner_rect.right - width) / 2,
+        (owner_rect.top + owner_rect.bottom - height) / 2,
+        width, height, owner, null_mut(), instance(), (&mut form as *mut Form<'_>).cast());
+    if !hwnd.is_null() {
+        EnableWindow(owner, 0);
+        ShowWindow(hwnd, SW_SHOW);
+        if let Some(first) = form.edits.first() {
+            SetFocus(*first);
+            SendMessageW(*first, EM_SETSEL, 0, -1);
+        }
+        let mut message = MSG::default();
+        while IsWindow(hwnd) != 0 {
+            match GetMessageW(&mut message, null_mut(), 0, 0) {
+                -1 => break,
+                0 => { PostQuitMessage(message.wParam as i32); break; }
+                _ if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize
+                    && (message.hwnd == hwnd || IsChild(hwnd, message.hwnd) != 0) => {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ if message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize
+                    && form.edits.contains(&message.hwnd) => {
+                    PostMessageW(hwnd, WM_COMMAND, ACCEPT, 0);
+                }
+                _ => {
+                    if IsDialogMessageW(hwnd, &message) == 0 {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
+        }
+        EnableWindow(owner, 1);
+        if IsWindow(hwnd) != 0 { DestroyWindow(hwnd); }
+        SetActiveWindow(owner);
+    } else {
+        error(owner, &io::Error::last_os_error().to_string());
+    }
+    for &edit in &form.edits {
+        if IsWindow(edit) != 0 { label(edit, ""); }
+    }
+    DeleteObject(form.font);
+    DeleteObject(form.brush);
+    form.accepted
+}
+
+unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let create = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+    }
+    let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Form<'_>;
+    if !data.is_null() {
+        match msg {
+            WM_CREATE => {
+                let form = &mut *data;
+                configure(hwnd);
+                form.font = font(hwnd, 16, FW_NORMAL as i32);
+                let s = |n| scale(hwnd, n);
+                for (i, (title, value, password)) in form.fields.iter().enumerate() {
+                    let y = 18 + i as i32 * 42;
+                    let name = child(hwnd, "STATIC", title, WS_VISIBLE | 0x0200, 0, 0);
+                    set_font(name, form.font);
+                    MoveWindow(name, s(18), s(y), s(138), s(30), 0);
+                    let mut style = WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32;
+                    if *password { style |= ES_PASSWORD as u32; }
+                    let edit = child(hwnd, "EDIT", value, style, WS_EX_CLIENTEDGE, (100 + i) as u16);
+                    SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
+                    set_font(edit, form.font);
+                    MoveWindow(edit, s(164), s(y), s(306), s(30), 0);
+                    form.edits.push(edit);
+                }
+                let y = s(24 + form.edits.len() as i32 * 42);
+                for (id, x, title, style) in [(ACCEPT, 274, "保存", BS_DEFPUSHBUTTON),
+                    (CANCEL, 378, "取消", BS_PUSHBUTTON)] {
+                    let button = child(hwnd, "BUTTON", title, WS_VISIBLE | WS_TABSTOP | style as u32, 0, id as u16);
+                    set_font(button, form.font);
+                    MoveWindow(button, s(x), y, s(92), s(33), 0);
+                }
+                return 0;
+            }
+            WM_COMMAND if wp & 0xffff == ACCEPT => {
+                match ((*data).validate)(&(*data).edits) {
+                    Ok(()) => { (*data).accepted = true; PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+                    Err(e) => error(hwnd, &e.to_string()),
+                }
+                return 0;
+            }
+            WM_COMMAND if wp & 0xffff == CANCEL => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+            WM_CLOSE => {
+                for (edit, field) in (*data).edits.iter().zip(&(*data).fields) {
+                    if field.2 { label(*edit, ""); SendMessageW(*edit, EM_EMPTYUNDOBUFFER, 0, 0); }
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            WM_ERASEBKGND => {
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                FillRect(wp as HDC, &rect, (*data).brush);
+                return 1;
+            }
+            WM_CTLCOLORSTATIC => {
+                SetTextColor(wp as HDC, MUTED);
+                SetBkColor(wp as HDC, CANVAS);
+                return (*data).brush as isize;
+            }
+            WM_NCDESTROY => { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0); }
+            _ => {}
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}

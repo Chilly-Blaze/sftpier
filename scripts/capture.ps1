@@ -1,0 +1,126 @@
+param(
+    [Parameter(Mandatory)][string]$Stage,
+    [string]$Binary = 'target/release/sftpier.exe',
+    [ValidateSet('connections','new','remote','transfers')][string]$View = 'connections',
+    [int]$Width = 960,
+    [string]$FixturePort
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$destination = Join-Path $root '.verify'
+[void][IO.Directory]::CreateDirectory($destination)
+$env:TEMP = Join-Path $root '.work\tmp'
+$env:TMP = $env:TEMP
+[void][IO.Directory]::CreateDirectory($env:TEMP)
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Capture {
+    public delegate bool EnumProc(IntPtr hwnd, IntPtr state);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr state);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hwnd, EnumProc cb, IntPtr state);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int n);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Rect r, int size);
+    [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr insert, int x, int y, int w, int height, uint flags);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int count);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int count);
+    [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
+    public static IntPtr Find(uint pid, string cls) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, state) => {
+            uint p; GetWindowThreadProcessId(h, out p);
+            var name = new StringBuilder(100); GetClassName(h, name, 100);
+            if (p != pid || name.ToString() != cls) return true;
+            found = h; return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static string Tree(IntPtr h) {
+        var snapshot = new StringBuilder();
+        EnumChildWindows(h, (c, state) => {
+            if (!IsWindowVisible(c)) return true;
+            var name = new StringBuilder(100);
+            var text = new StringBuilder(500);
+            GetClassName(c, name, 100);
+            if (name.ToString() != "Edit") GetWindowText(c, text, 500);
+            Rect r; GetWindowRect(c, out r);
+            snapshot.AppendLine($"{GetDlgCtrlID(c)} {name} [{r.Left},{r.Top} - {r.Right},{r.Bottom}] {text}");
+            return true;
+        }, IntPtr.Zero);
+        return snapshot.ToString();
+    }
+}
+'@
+function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
+    for ($attempt=0; $attempt -lt 60; $attempt++) {
+        $handle = [Capture]::Find($ProcessId, $Class)
+        if ($handle -ne [IntPtr]::Zero) { return $handle }
+        Start-Sleep -Milliseconds 100
+    }
+    throw "Window $Class did not appear"
+}
+
+[void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
+$binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
+$appArguments = @()
+if ($View -in 'remote','transfers') {
+    if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
+    $appArguments = @('--verify-server', $FixturePort, $View)
+}
+$process = if ($appArguments.Count) {
+    Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
+} else {
+    Start-Process -FilePath $binary -PassThru -WindowStyle Hidden
+}
+try {
+    $main = Get-WindowHandle $process.Id 'SftPier.Main'
+    [void][Capture]::ShowWindowAsync($main, 5)
+    [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $Width, 660, 0x40)
+    [void][Capture]::SetForegroundWindow($main)
+    $handle = $main
+    if ($View -eq 'new') {
+        [void][Capture]::PostMessage($main, 0x111, [UIntPtr]103, [IntPtr]::Zero)
+        $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+    }
+    Start-Sleep -Milliseconds 780
+    [void][Capture]::DwmFlush()
+    $frame = [Capture+Rect]::new()
+    $bounds = [Capture+Rect]::new()
+    if (![Capture]::GetWindowRect($handle, [ref]$bounds)) { throw 'GetWindowRect failed' }
+    if ([Capture]::DwmGetWindowAttribute($handle, 9, [ref]$frame, 16) -ne 0) { $frame = $bounds }
+    $full = [Drawing.Bitmap]::new(($bounds.Right - $bounds.Left), ($bounds.Bottom - $bounds.Top))
+    $graphics = [Drawing.Graphics]::FromImage($full)
+    try {
+        $dc = $graphics.GetHdc()
+        try {
+            if (![Capture]::PrintWindow($handle, $dc, 2)) { throw 'PrintWindow failed' }
+        } finally { $graphics.ReleaseHdc($dc) }
+        $crop = [Drawing.Rectangle]::FromLTRB(($frame.Left-$bounds.Left), ($frame.Top-$bounds.Top),
+            ($frame.Right-$bounds.Left), ($frame.Bottom-$bounds.Top))
+        $image = $full.Clone($crop, [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+        try {
+            $name = Join-Path $destination "$Stage-$View"
+            $image.Save("$name.png", [Drawing.Imaging.ImageFormat]::Png)
+            [IO.File]::WriteAllText("$name-controls.txt", [Capture]::Tree($handle))
+            Get-Item -LiteralPath "$name.png"
+        } finally { $image.Dispose() }
+    } finally { $graphics.Dispose(); $full.Dispose() }
+} finally {
+    if (!$process.HasExited) {
+        if ($handle -and $handle -ne $main) { [void][Capture]::PostMessage($handle, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero) }
+        if ($main) { [void][Capture]::PostMessage($main, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero) }
+        if (!$process.WaitForExit(3000)) { $process.Kill() }
+    }
+}
