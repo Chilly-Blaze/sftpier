@@ -32,6 +32,7 @@ public static class Capture {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Rect r, int size);
     [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+    [DllImport("user32.dll")] public static extern bool RedrawWindow(IntPtr h, IntPtr rect, IntPtr region, uint flags);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr insert, int x, int y, int w, int height, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int count);
@@ -48,12 +49,12 @@ public static class Capture {
         }, IntPtr.Zero);
         return found;
     }
-    public static IntPtr FindTitle(string exact) {
+    public static IntPtr FindEditor(string prefix) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, state) => {
             if (!IsWindowVisible(h)) return true;
             var text = new StringBuilder(300); GetWindowText(h, text, 300);
-            if (text.ToString() != exact) return true;
+            if (!text.ToString().StartsWith(prefix) || !text.ToString().EndsWith(" - Notepad")) return true;
             found = h; return false;
         }, IntPtr.Zero);
         return found;
@@ -107,9 +108,9 @@ try {
     }
     Start-Sleep -Milliseconds 780
     if ($View -eq 'edit') {
-        $expected = 'SftPier-verify-edit.txt - Notepad'
+        $expected = 'SftPier-verify-edit [SftPier-'
         for ($attempt=0; $attempt -lt 50; $attempt++) {
-            $editor = [Capture]::FindTitle($expected)
+            $editor = [Capture]::FindEditor($expected)
             if ($editor -ne [IntPtr]::Zero -and [Capture]::Tree($main).Contains('正在监视保存')) { break }
             Start-Sleep -Milliseconds 100
         }
@@ -122,6 +123,7 @@ try {
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
         Start-Sleep -Milliseconds 550
     }
+    [void][Capture]::RedrawWindow($handle, [IntPtr]::Zero, [IntPtr]::Zero, 0x581)
     [void][Capture]::DwmFlush()
     $frame = [Capture+Rect]::new()
     $bounds = [Capture+Rect]::new()
@@ -146,7 +148,7 @@ try {
     } finally { $graphics.Dispose(); $full.Dispose() }
     if ($View -eq 'edit' -and $VerifyEdit) {
         $work = Join-Path $root ".work/verify-ui-$FixturePort-$($process.Id)/edits"
-        $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit.txt')
+        $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit *.txt')
         if ($file.Count -ne 1) { throw 'Isolated editor file was not found' }
         [IO.File]::WriteAllText($file[0].FullName, 'saved by the acceptance test')
         for ($attempt=0; $attempt -lt 60 -and ![Capture]::Tree($main).Contains('已回传'); $attempt++) {

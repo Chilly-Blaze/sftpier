@@ -1,11 +1,14 @@
-use crate::{config::{Profile, atomic_json}, editor::{Editing, Update}, transfer::{self, Progress, Stop, Transfer}};
+use crate::{
+    config::{Profile, atomic_json},
+    editor::{Editing, Update},
+    transfer::{self, Progress, Stop, Transfer},
+};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ssh2::{ErrorCode, FileStat, HashType, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 use std::{
     collections::BTreeMap,
     error::Error,
-    fs,
-    io,
+    fs, io,
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
@@ -23,8 +26,12 @@ pub struct Entry {
 }
 
 impl Entry {
-    pub fn dir(&self) -> bool { self.stat.is_dir() }
-    pub fn file(&self) -> bool { self.stat.is_file() }
+    pub fn dir(&self) -> bool {
+        self.stat.is_dir()
+    }
+    pub fn file(&self) -> bool {
+        self.stat.is_file()
+    }
 }
 
 #[derive(Debug)]
@@ -39,7 +46,10 @@ pub fn join(parent: &str, name: &str) -> String {
 }
 
 pub fn parent(path: &str) -> &str {
-    let prefix = path.trim_end_matches('/').rsplit_once('/').map(|(prefix, _)| prefix);
+    let prefix = path
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map(|(prefix, _)| prefix);
     prefix.filter(|s| !s.is_empty()).unwrap_or("/")
 }
 
@@ -62,31 +72,51 @@ impl Remote {
         let mut session = Session::new()?;
         session.set_tcp_stream(stream);
         session.set_timeout(12_000);
-        session.handshake().map_err(|e| failure(format!("SSH 握手失败：{e}")))?;
+        session
+            .handshake()
+            .map_err(|e| failure(format!("SSH 握手失败：{e}")))?;
         verify_host(&session, profile, base)?;
-        let password = profile.password().map_err(|e| failure(format!("无法解密保存的密码：{e}")))?;
-        session.userauth_password(&profile.user, &password)
+        let password = profile
+            .password()
+            .map_err(|e| failure(format!("无法解密保存的密码：{e}")))?;
+        session
+            .userauth_password(&profile.user, &password)
             .map_err(|e| failure(format!("SSH 认证失败，请编辑连接后重试。{e}")))?;
         drop(password);
-        let sftp = session.sftp().map_err(|e| failure(format!("无法启动 SFTP：{e}")))?;
+        let sftp = session
+            .sftp()
+            .map_err(|e| failure(format!("无法启动 SFTP：{e}")))?;
         Ok(Self { sftp, session })
     }
 
     fn browse(&self, path: &str) -> Result<Directory> {
-        let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.sftp.realpath(Path::new(path))))
-            .map_err(|_| failure("服务器返回的远程路径无法以 UTF-8 表示。"))??;
-        let path = resolved.to_str().filter(|s| s.starts_with('/') && !s.contains(['\\', '\0']))
+        let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.sftp.realpath(Path::new(path))
+        }))
+        .map_err(|_| failure("服务器返回的远程路径无法以 UTF-8 表示。"))??;
+        let path = resolved
+            .to_str()
+            .filter(|s| s.starts_with('/') && !s.contains(['\\', '\0']))
             .ok_or_else(|| failure("服务器返回了无效的绝对路径。"))?;
         let path = match path.trim_end_matches('/') {
             "" => "/".to_owned(),
             trimmed => trimmed.to_owned(),
         };
         let (entries, skipped) = self.entries(&path)?;
-        Ok(Directory { path, entries, skipped })
+        Ok(Directory {
+            path,
+            entries,
+            skipped,
+        })
     }
 
     pub(crate) fn exclusive(&self, path: &str, mode: i32) -> Result<ssh2::File> {
-        Ok(self.sftp.open_mode(path, OpenFlags::WRITE | OpenFlags::EXCLUSIVE, mode, OpenType::File)?)
+        Ok(self.sftp.open_mode(
+            path,
+            OpenFlags::WRITE | OpenFlags::EXCLUSIVE,
+            mode,
+            OpenType::File,
+        )?)
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
@@ -107,10 +137,18 @@ impl Remote {
             Mutation::Rename { from, to } => {
                 require_leaf(&from)?;
                 require_leaf(&to)?;
-                if from == to { return Ok((to, "名称保持原样")); }
+                if from == to {
+                    return Ok((to, "名称保持原样"));
+                }
                 let target = join(directory, &to);
-                if self.exists(&target)? { return Err(failure("目标名称已存在。")); }
-                self.sftp.rename(Path::new(&join(directory, &from)), Path::new(&target), Some(RenameFlags::empty()))?;
+                if self.exists(&target)? {
+                    return Err(failure("目标名称已存在。"));
+                }
+                self.sftp.rename(
+                    Path::new(&join(directory, &from)),
+                    Path::new(&target),
+                    Some(RenameFlags::empty()),
+                )?;
                 Ok((to, "已重命名"))
             }
             Mutation::Copy(name) => {
@@ -120,12 +158,17 @@ impl Remote {
                 for index in 1..=10_000 {
                     let candidate = copy_name(&name, stat.is_dir(), index);
                     let target = join(directory, &candidate);
-                    if self.exists(&target)? { continue; }
+                    if self.exists(&target)? {
+                        continue;
+                    }
                     let mut created = Vec::new();
                     if let Err(e) = self.copy_tree(&source, &target, &mut created, 0) {
                         for (path, is_dir) in created.iter().rev() {
-                            let _ = if *is_dir { self.sftp.rmdir(Path::new(path)) }
-                                else { self.sftp.unlink(Path::new(path)) };
+                            let _ = if *is_dir {
+                                self.sftp.rmdir(Path::new(path))
+                            } else {
+                                self.sftp.unlink(Path::new(path))
+                            };
                         }
                         return Err(e);
                     }
@@ -136,16 +179,31 @@ impl Remote {
         }
     }
 
-    fn copy_tree(&self, source: &str, target: &str, created: &mut Vec<(String, bool)>, depth: u32) -> Result<()> {
-        if depth > 256 { return Err(failure("目录嵌套超过 256 层。")); }
+    fn copy_tree(
+        &self,
+        source: &str,
+        target: &str,
+        created: &mut Vec<(String, bool)>,
+        depth: u32,
+    ) -> Result<()> {
+        if depth > 256 {
+            return Err(failure("目录嵌套超过 256 层。"));
+        }
         let stat = self.sftp.lstat(Path::new(source))?;
         if stat.is_dir() {
             self.sftp.mkdir(Path::new(target), 0o700)?;
             created.push((target.to_owned(), true));
             let (entries, skipped) = self.entries(source)?;
-            if skipped > 0 { return Err(failure("目录包含无法复制的文件名。")); }
+            if skipped > 0 {
+                return Err(failure("目录包含无法复制的文件名。"));
+            }
             for entry in entries {
-                self.copy_tree(&join(source, &entry.name), &join(target, &entry.name), created, depth + 1)?;
+                self.copy_tree(
+                    &join(source, &entry.name),
+                    &join(target, &entry.name),
+                    created,
+                    depth + 1,
+                )?;
             }
         } else if stat.is_file() {
             let mut input = self.sftp.open(Path::new(source))?;
@@ -156,10 +214,17 @@ impl Remote {
         } else {
             return Err(failure(format!("无法复制链接或特殊文件：{source}")));
         }
-        self.sftp.setstat(Path::new(target), FileStat {
-            size: None, uid: None, gid: None, perm: stat.perm.map(|mode| mode & 0o777),
-            atime: stat.atime, mtime: stat.mtime,
-        })?;
+        self.sftp.setstat(
+            Path::new(target),
+            FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: stat.perm.map(|mode| mode & 0o777),
+                atime: stat.atime,
+                mtime: stat.mtime,
+            },
+        )?;
         Ok(())
     }
 
@@ -173,46 +238,80 @@ impl Remote {
             let item = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.readdir()));
             let (name, stat) = match item {
                 Ok(Ok(item)) => item,
-                Ok(Err(e)) if e.code() == ErrorCode::Session(-16) && e.message() == "no more files" => break,
+                Ok(Err(e))
+                    if e.code() == ErrorCode::Session(-16) && e.message() == "no more files" =>
+                {
+                    break;
+                }
                 Ok(Err(e)) => return Err(e.into()),
-                Err(_) => { skipped += 1; continue; }
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
             };
             let name = name.to_str().unwrap_or_default();
-            if matches!(name, "." | "..") { continue; }
-            if !valid_leaf(name) { skipped += 1; continue; }
-            entries.push(Entry { name: name.to_owned(), stat });
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            if !valid_leaf(name) {
+                skipped += 1;
+                continue;
+            }
+            entries.push(Entry {
+                name: name.to_owned(),
+                stat,
+            });
         }
-        entries.sort_by(|a, b| b.dir().cmp(&a.dir()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name)));
+        entries.sort_by(|a, b| {
+            b.dir()
+                .cmp(&a.dir())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         Ok((entries, skipped))
     }
 }
 
 fn dial(profile: &Profile) -> Result<TcpStream> {
     let (tx, rx) = mpsc::sync_channel(1);
-    let host = profile.host.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let host = profile
+        .host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
     let port = profile.port;
     let start = Instant::now();
     thread::spawn(move || {
-        let result = (host.as_str(), port).to_socket_addrs().map(|addrs| addrs.collect::<Vec<_>>());
+        let result = (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect::<Vec<_>>());
         let _ = tx.send(result);
     });
-    let addresses = rx.recv_timeout(CONNECT_TIMEOUT).map_err(|_| failure("主机名解析超时。"))?
+    let addresses = rx
+        .recv_timeout(CONNECT_TIMEOUT)
+        .map_err(|_| failure("主机名解析超时。"))?
         .map_err(|e| failure(format!("无法解析主机名：{e}")))?;
     let mut last = None;
     for address in addresses {
         let remaining = CONNECT_TIMEOUT.saturating_sub(start.elapsed());
-        if remaining.is_zero() { break; }
+        if remaining.is_zero() {
+            break;
+        }
         match TcpStream::connect_timeout(&address, remaining.min(Duration::from_secs(3))) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = Some(e),
         }
     }
-    Err(failure(last.map(|e| format!("无法连接服务器：{e}")).unwrap_or_else(|| "连接超时。".into())))
+    Err(failure(
+        last.map(|e| format!("无法连接服务器：{e}"))
+            .unwrap_or_else(|| "连接超时。".into()),
+    ))
 }
 
 fn verify_host(session: &Session, profile: &Profile, base: &Path) -> Result<()> {
-    let hash = session.host_key_hash(HashType::Sha256).ok_or_else(|| failure("服务器未提供可校验的主机密钥。"))?;
+    let hash = session
+        .host_key_hash(HashType::Sha256)
+        .ok_or_else(|| failure("服务器未提供可校验的主机密钥。"))?;
     let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
     let path = base.join("known-hosts.json");
     let mut hosts: BTreeMap<String, String> = match fs::read(&path) {
@@ -220,7 +319,11 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path) -> Result<()> 
         Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
         Err(e) => return Err(e.into()),
     };
-    let endpoint = format!("[{}]:{}", profile.host.trim_matches(['[', ']']).to_lowercase(), profile.port);
+    let endpoint = format!(
+        "[{}]:{}",
+        profile.host.trim_matches(['[', ']']).to_lowercase(),
+        profile.port
+    );
     match hosts.get(&endpoint) {
         Some(expected) if expected != &fingerprint => Err(failure(format!(
             "服务器主机密钥已变更。连接已中止。\n{endpoint}\n已保存 {expected}\n当前 {fingerprint}"
@@ -235,13 +338,27 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path) -> Result<()> 
 }
 
 pub fn require_leaf(name: &str) -> Result<()> {
-    if valid_leaf(name) { Ok(()) } else { Err(failure("请输入有效名称，名称不能包含斜杠。")) }
+    if valid_leaf(name) {
+        Ok(())
+    } else {
+        Err(failure("请输入有效名称，名称不能包含斜杠。"))
+    }
 }
 
 fn copy_name(name: &str, directory: bool, index: u32) -> String {
-    let (stem, ext) = if directory { (name, "") }
-        else { name.rfind('.').filter(|i| *i > 0).map(|i| name.split_at(i)).unwrap_or((name, "")) };
-    if index == 1 { format!("{stem}_copy{ext}") } else { format!("{stem}_copy_{index}{ext}") }
+    let (stem, ext) = if directory {
+        (name, "")
+    } else {
+        name.rfind('.')
+            .filter(|i| *i > 0)
+            .map(|i| name.split_at(i))
+            .unwrap_or((name, ""))
+    };
+    if index == 1 {
+        format!("{stem}_copy{ext}")
+    } else {
+        format!("{stem}_copy_{index}{ext}")
+    }
 }
 
 pub enum Mutation {
@@ -252,22 +369,41 @@ pub enum Mutation {
 
 pub enum Command {
     Browse(String),
-    Open { directory: String, name: String },
+    Open {
+        directory: String,
+        name: String,
+    },
     FinishEdit,
-    Mutate { directory: String, action: Mutation },
-    Transfer { current: String, transfer: Transfer, stop: Stop },
+    KeepEdit,
+    Mutate {
+        directory: String,
+        action: Mutation,
+    },
+    Transfer {
+        current: String,
+        transfer: Transfer,
+        stop: Stop,
+    },
 }
 
 pub enum Event {
     Ready(Directory),
     Browsed(Directory),
-    Changed { directory: Directory, name: String, action: &'static str },
+    Changed {
+        directory: Directory,
+        name: String,
+        action: &'static str,
+    },
     Progress(Progress),
     EditOpened(String),
     EditSaved(String),
     EditFinished(String),
     EditFailed(String),
-    Transferred { count: usize, directory: Option<Directory> },
+    EditKept(String),
+    Transferred {
+        count: usize,
+        directory: Option<Directory>,
+    },
     Failed(String),
 }
 
@@ -282,27 +418,42 @@ impl Worker {
         let (outbox, events) = mpsc::channel();
         thread::spawn(move || {
             let connected = Remote::connect(&profile, &base).and_then(|remote| {
-                let directory = remote.browse(&profile.path)
+                let directory = remote
+                    .browse(&profile.path)
                     .map_err(|e| failure(format!("无法打开默认路径 {}：{e}", profile.path)))?;
                 Ok((remote, directory))
             });
             let (remote, directory) = match connected {
                 Ok(ready) => ready,
-                Err(e) => { let _ = outbox.send(Event::Failed(e.to_string())); return; }
+                Err(e) => {
+                    let _ = outbox.send(Event::Failed(e.to_string()));
+                    return;
+                }
             };
-            if outbox.send(Event::Ready(directory)).is_err() { return; }
+            if outbox.send(Event::Ready(directory)).is_err() {
+                return;
+            }
             let mut editing: Option<Editing> = None;
             let mut last_poll = Instant::now();
             loop {
-                if let Some(edit) = &mut editing && last_poll.elapsed() >= Duration::from_millis(350) {
+                if let Some(edit) = &mut editing
+                    && last_poll.elapsed() >= Duration::from_millis(350)
+                {
                     last_poll = Instant::now();
                     let event = match edit.poll(&remote) {
                         Update::Waiting => None,
                         Update::Saved(name) => Some(Event::EditSaved(name)),
                         Update::Failed(message) => Some(Event::EditFailed(message)),
-                        Update::Finished(name) => { editing = None; Some(Event::EditFinished(name)) }
+                        Update::Finished(name) => {
+                            editing = None;
+                            Some(Event::EditFinished(name))
+                        }
                     };
-                    if let Some(event) = event && outbox.send(event).is_err() { return; }
+                    if let Some(event) = event
+                        && outbox.send(event).is_err()
+                    {
+                        return;
+                    }
                 }
                 let command = if editing.is_some() {
                     match inbox.recv_timeout(Duration::from_millis(350)) {
@@ -311,39 +462,71 @@ impl Worker {
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                 } else {
-                    match inbox.recv() { Ok(command) => command, Err(_) => return }
+                    match inbox.recv() {
+                        Ok(command) => command,
+                        Err(_) => return,
+                    }
                 };
                 let event = match command {
                     Command::Open { directory, name } => {
-                        if editing.is_some() { continue; }
-                        match Editing::start(&remote, &base, join(&directory, &name), name.clone()) {
-                            Ok(edit) => { editing = Some(edit); Event::EditOpened(name) }
+                        if editing.is_some() {
+                            continue;
+                        }
+                        match Editing::start(&remote, &base, join(&directory, &name), name.clone())
+                        {
+                            Ok(edit) => {
+                                editing = Some(edit);
+                                Event::EditOpened(name)
+                            }
                             Err(e) => Event::Failed(format!("打开失败：{e}")),
                         }
                     }
+                    Command::KeepEdit => {
+                        let Some(edit) = editing.take() else {
+                            continue;
+                        };
+                        Event::EditKept(edit.location())
+                    }
                     Command::FinishEdit => {
-                        if let Some(edit) = &mut editing { edit.finish(); }
+                        if let Some(edit) = &mut editing {
+                            edit.finish();
+                        }
                         continue;
                     }
                     Command::Browse(path) => match remote.browse(&path) {
                         Ok(dir) => Event::Browsed(dir),
                         Err(e) => Event::Failed(format!("无法打开 {path}：{e}")),
                     },
-                    Command::Transfer { current, transfer, stop } => match transfer::run(&remote, transfer, &stop, |progress| {
+                    Command::Transfer {
+                        current,
+                        transfer,
+                        stop,
+                    } => match transfer::run(&remote, transfer, &stop, |progress| {
                         let _ = outbox.send(Event::Progress(progress));
                     }) {
-                        Ok(count) => Event::Transferred { count, directory: remote.browse(&current).ok() },
+                        Ok(count) => Event::Transferred {
+                            count,
+                            directory: remote.browse(&current).ok(),
+                        },
                         Err(e) => Event::Failed(format!("传输：{e}")),
                     },
-                    Command::Mutate { directory, action } => match remote.mutate(&directory, action) {
-                        Ok((name, action)) => match remote.browse(&directory) {
-                            Ok(directory) => Event::Changed { directory, name, action },
-                            Err(e) => Event::Failed(format!("{action} {name}，刷新失败：{e}")),
-                        },
-                        Err(e) => Event::Failed(format!("远程操作失败：{e}")),
-                    },
+                    Command::Mutate { directory, action } => {
+                        match remote.mutate(&directory, action) {
+                            Ok((name, action)) => match remote.browse(&directory) {
+                                Ok(directory) => Event::Changed {
+                                    directory,
+                                    name,
+                                    action,
+                                },
+                                Err(e) => Event::Failed(format!("{action} {name}，刷新失败：{e}")),
+                            },
+                            Err(e) => Event::Failed(format!("远程操作失败：{e}")),
+                        }
+                    }
                 };
-                if outbox.send(event).is_err() { return; }
+                if outbox.send(event).is_err() {
+                    return;
+                }
             }
         });
         Self { commands, events }
@@ -363,80 +546,270 @@ mod tests {
         assert_eq!(parent("/srv"), "/");
         assert_eq!(parent("/"), "/");
         assert!(valid_leaf("实验 : 1"));
-        for name in ["", ".", "..", "a/b", "a\\b", "a\0b"] { assert!(!valid_leaf(name)); }
+        for name in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
+            assert!(!valid_leaf(name));
+        }
     }
 
     #[test]
     #[ignore = "requires project-local loopback SFTP fixture"]
     fn password_login_browse_and_reject_changed_host_key() {
-        let port = std::env::var("SFTPIER_FIXTURE_PORT").unwrap().parse().unwrap();
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".work")
+        let port = std::env::var("SFTPIER_FIXTURE_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
             .join(format!("hosts-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
-        let profile = Profile::new("测试".into(), "127.0.0.1".into(), port, "fixture".into(), "/".into(),
-            Zeroizing::new("loopback-fixture".into()), None).unwrap();
+        let profile = Profile::new(
+            "测试".into(),
+            "127.0.0.1".into(),
+            port,
+            "fixture".into(),
+            "/".into(),
+            Zeroizing::new("loopback-fixture".into()),
+            None,
+        )
+        .unwrap();
         let remote = Remote::connect(&profile, &path).unwrap();
         let dir = remote.browse("/").unwrap();
         assert_eq!(dir.path, "/");
-        assert!(dir.entries.iter().any(|entry| entry.dir() && entry.name == "项目"));
-        assert!(dir.entries.iter().any(|entry| entry.file() && entry.name == "README.txt"));
+        assert!(
+            dir.entries
+                .iter()
+                .any(|entry| entry.dir() && entry.name == "项目")
+        );
+        assert!(
+            dir.entries
+                .iter()
+                .any(|entry| entry.file() && entry.name == "README.txt")
+        );
         let test_dir = format!("/mutation-{}", std::process::id());
         remote.sftp.mkdir(Path::new(&test_dir), 0o700).unwrap();
-        let created = remote.mutate(&test_dir, Mutation::Create("新建.txt".into())).unwrap();
+        let created = remote
+            .mutate(&test_dir, Mutation::Create("新建.txt".into()))
+            .unwrap();
         assert_eq!(created.0, "新建.txt");
-        assert!(remote.mutate(&test_dir, Mutation::Create("新建.txt".into())).is_err());
-        remote.sftp.mkdir(Path::new(&join(&test_dir, "旧目录")), 0o700).unwrap();
-        remote.mutate(&test_dir, Mutation::Rename { from: "旧目录".into(), to: "新目录".into() }).unwrap();
-        assert!(remote.mutate(&test_dir, Mutation::Rename { from: "新目录".into(), to: "新建.txt".into() }).is_err());
-        let mut nested = remote.exclusive(&join(&test_dir, "新目录/child.txt"), 0o600).unwrap();
+        assert!(
+            remote
+                .mutate(&test_dir, Mutation::Create("新建.txt".into()))
+                .is_err()
+        );
+        remote
+            .sftp
+            .mkdir(Path::new(&join(&test_dir, "旧目录")), 0o700)
+            .unwrap();
+        remote
+            .mutate(
+                &test_dir,
+                Mutation::Rename {
+                    from: "旧目录".into(),
+                    to: "新目录".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            remote
+                .mutate(
+                    &test_dir,
+                    Mutation::Rename {
+                        from: "新目录".into(),
+                        to: "新建.txt".into()
+                    }
+                )
+                .is_err()
+        );
+        let mut nested = remote
+            .exclusive(&join(&test_dir, "新目录/child.txt"), 0o600)
+            .unwrap();
         use std::io::{Read, Write};
         nested.write_all("内容".as_bytes()).unwrap();
         nested.close().unwrap();
         for name in ["新目录_copy", "新目录_copy_2"] {
-            assert_eq!(remote.mutate(&test_dir, Mutation::Copy("新目录".into())).unwrap().0, name);
+            assert_eq!(
+                remote
+                    .mutate(&test_dir, Mutation::Copy("新目录".into()))
+                    .unwrap()
+                    .0,
+                name
+            );
             let mut output = String::new();
             let folder = join(&test_dir, name);
             let child = join(&folder, "child.txt");
-            remote.sftp.open(Path::new(&child)).unwrap().read_to_string(&mut output).unwrap();
+            remote
+                .sftp
+                .open(Path::new(&child))
+                .unwrap()
+                .read_to_string(&mut output)
+                .unwrap();
             assert_eq!(output, "内容");
             remote.sftp.unlink(Path::new(&child)).unwrap();
             remote.sftp.rmdir(Path::new(&folder)).unwrap();
-            if name == "新目录_copy" { remote.sftp.mkdir(Path::new(&folder), 0o700).unwrap(); }
+            if name == "新目录_copy" {
+                remote.sftp.mkdir(Path::new(&folder), 0o700).unwrap();
+            }
         }
-        assert_eq!(remote.mutate(&test_dir, Mutation::Copy("新建.txt".into())).unwrap().0, "新建_copy.txt");
+        assert_eq!(
+            remote
+                .mutate(&test_dir, Mutation::Copy("新建.txt".into()))
+                .unwrap()
+                .0,
+            "新建_copy.txt"
+        );
         for name in ["新建.txt", "新建_copy.txt", "新目录/child.txt"] {
-            remote.sftp.unlink(Path::new(&join(&test_dir, name))).unwrap();
+            remote
+                .sftp
+                .unlink(Path::new(&join(&test_dir, name)))
+                .unwrap();
         }
         for name in ["新目录", "新目录_copy"] {
-            remote.sftp.rmdir(Path::new(&join(&test_dir, name))).unwrap();
+            remote
+                .sftp
+                .rmdir(Path::new(&join(&test_dir, name)))
+                .unwrap();
         }
         remote.sftp.rmdir(Path::new(&test_dir)).unwrap();
         let upload_name = format!("本地项目-{}", std::process::id());
+        let separate_name = format!("single-{}.txt", std::process::id());
+        let separate = path.join(&separate_name);
+        fs::write(&separate, b"second file").unwrap();
+        let remote_target = "/项目";
         let send = path.join(&upload_name);
         fs::create_dir(&send).unwrap();
         fs::write(send.join("upload.txt"), b"nested transfer").unwrap();
         let stop = Stop::default();
         let mut last = None;
-        assert_eq!(transfer::run(&remote, Transfer::Upload { paths: vec![send], target: "/".into() }, &stop,
-            |p| last = Some(p)).unwrap(), 2);
-        assert_eq!(last.unwrap().bytes, 15);
+        assert_eq!(
+            transfer::run(
+                &remote,
+                Transfer::Upload {
+                    paths: vec![send, separate],
+                    target: remote_target.into()
+                },
+                &stop,
+                |p| last = Some(p)
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(last.unwrap().bytes, 26);
         let save = path.join("download");
         fs::create_dir(&save).unwrap();
-        let entries = remote.browse("/").unwrap().entries.into_iter()
-            .filter(|entry| [upload_name.as_str(), "README.txt"].contains(&entry.name.as_str())).collect::<Vec<_>>();
-        assert_eq!(transfer::run(&remote, Transfer::Download { entries: entries.clone(), source: "/".into(),
-            target: save.clone() }, &stop, |_| {}).unwrap(), 3);
-        assert_eq!(fs::read(save.join(&upload_name).join("upload.txt")).unwrap(), b"nested transfer");
-        assert_eq!(fs::read(save.join("README.txt")).unwrap(), b"SftPier loopback\n");
-        assert!(transfer::run(&remote, Transfer::Download { entries, source: "/".into(), target: save },
-            &stop, |_| {}).is_err());
-        remote.sftp.unlink(Path::new(&format!("/{upload_name}/upload.txt"))).unwrap();
-        remote.sftp.rmdir(Path::new(&format!("/{upload_name}"))).unwrap();
+        let entries = remote
+            .browse(remote_target)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|entry| {
+                [upload_name.as_str(), separate_name.as_str()].contains(&entry.name.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            transfer::run(
+                &remote,
+                Transfer::Download {
+                    entries: entries.clone(),
+                    source: remote_target.into(),
+                    target: save.clone()
+                },
+                &stop,
+                |_| {}
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            fs::read(save.join(&upload_name).join("upload.txt")).unwrap(),
+            b"nested transfer"
+        );
+        assert_eq!(fs::read(save.join(&separate_name)).unwrap(), b"second file");
+        assert!(
+            transfer::run(
+                &remote,
+                Transfer::Download {
+                    entries,
+                    source: remote_target.into(),
+                    target: save
+                },
+                &stop,
+                |_| {}
+            )
+            .is_err()
+        );
+        remote
+            .sftp
+            .unlink(Path::new(&format!(
+                "{remote_target}/{upload_name}/upload.txt"
+            )))
+            .unwrap();
+        remote
+            .sftp
+            .rmdir(Path::new(&join(remote_target, &upload_name)))
+            .unwrap();
+        remote
+            .sftp
+            .unlink(Path::new(&join(remote_target, &separate_name)))
+            .unwrap();
+        let target = path.join("cancelled");
+        fs::create_dir(&target).unwrap();
+        let entries = remote
+            .browse("/")
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter(|entry| entry.name == "archive.bin")
+            .collect();
+        let cancel = Stop::default();
+        let cancelled = transfer::run(
+            &remote,
+            Transfer::Download {
+                entries,
+                source: "/".into(),
+                target: target.clone(),
+            },
+            &cancel,
+            |progress| {
+                if progress.bytes > 0 {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(cancelled.unwrap_err().to_string().contains("取消"));
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+
+        let invalid = Profile::new(
+            "测试".into(),
+            "127.0.0.1".into(),
+            port,
+            "fixture".into(),
+            "/".into(),
+            Zeroizing::new("wrong-fixture-password".into()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            Remote::connect(&invalid, &path)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("认证失败")
+        );
         let known = path.join("known-hosts.json");
         let original = fs::read_to_string(&known).unwrap();
         assert!(original.contains("SHA256:"));
-        fs::write(&known, format!("{{\"[127.0.0.1]:{port}\":\"SHA256:untrusted\"}}")).unwrap();
-        assert!(Remote::connect(&profile, &path).err().unwrap().to_string().contains("已变更"));
+        fs::write(
+            &known,
+            format!("{{\"[127.0.0.1]:{port}\":\"SHA256:untrusted\"}}"),
+        )
+        .unwrap();
+        assert!(
+            Remote::connect(&profile, &path)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("已变更")
+        );
         fs::remove_file(known).unwrap();
         fs::remove_dir_all(path).unwrap();
     }
