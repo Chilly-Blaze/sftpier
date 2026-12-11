@@ -1,7 +1,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{config::{Profile, Profiles}, dialog, remote::{self, Command, Directory, Event, Mutation, Worker}, win::*};
-use std::cell::RefCell;
+use crate::{drop_target, transfer::{Progress, Stop, Transfer}};
+use std::{cell::RefCell, path::PathBuf, sync::atomic::Ordering};
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -26,8 +27,12 @@ const POLL: usize = 2;
 const CREATE_FILE: u16 = 115;
 const RENAME: u16 = 116;
 const COPY: u16 = 117;
+const UPLOAD: u16 = 118;
+const DOWNLOAD: u16 = 119;
+const CANCEL_TRANSFER: u16 = 120;
 const ACTIONS: &[(u16, &str, i32)] = &[
     (CREATE_FILE, "＋ 新建文件", 113), (RENAME, "重命名", 85), (COPY, "原地复制", 98),
+    (UPLOAD, "上传文件", 94), (DOWNLOAD, "下载所选", 98),
 ];
 const REMOTE_BUTTONS: [(u16, &str, i32); 4] =
     [(GO, "转到", 62), (UP, "↑ 上级", 76), (REFRESH, "刷新", 70), (BACK, "返回连接", 106)];
@@ -50,6 +55,14 @@ struct App {
     session: Option<Worker>,
     session_name: String,
     busy: bool,
+    registration: Option<drop_target::Registration>,
+    progress: Option<Progress>,
+    progress_bar: HWND,
+    cancel_transfer: HWND,
+    stop: Option<Stop>,
+    shown_progress: u32,
+    drag: Option<Option<usize>>,
+    fixture_transfer: bool,
     normal: HFONT,
     title: HFONT,
     canvas: HBRUSH,
@@ -79,6 +92,14 @@ impl App {
             ShowWindow(control, SW_HIDE);
             (control, *width)
         }).collect();
+        let progress_bar = child(hwnd, "msctls_progress32", "", PBS_SMOOTH, 0, 0);
+        SendMessageW(progress_bar, PBM_SETRANGE32, 0, 10_000);
+        SetWindowTheme(progress_bar, wide("").as_ptr(), wide("").as_ptr());
+        SendMessageW(progress_bar, PBM_SETBARCOLOR, 0, ROSE as isize);
+        SendMessageW(progress_bar, PBM_SETBKCOLOR, 0, BLUSH as isize);
+        let cancel_transfer = button(hwnd, CANCEL_TRANSFER, "取消传输");
+        ShowWindow(cancel_transfer, SW_HIDE);
+        let registration = drop_target::Registration::register(list, hwnd);
         let mut app = Self {
             list,
             status,
@@ -94,6 +115,14 @@ impl App {
             session: None,
             session_name: String::new(),
             busy: false,
+            registration: registration.ok(),
+            progress: None,
+            progress_bar,
+            cancel_transfer,
+            stop: None,
+            shown_progress: 0,
+            drag: None,
+            fixture_transfer: std::env::args().nth(3).as_deref() == Some("transfers"),
             normal: null_mut(),
             title: null_mut(),
             canvas: CreateSolidBrush(CANVAS),
@@ -110,6 +139,7 @@ impl App {
         set_font(self.status, normal);
         set_font(self.search, normal);
         set_font(self.path, normal);
+        set_font(self.cancel_transfer, normal);
         for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons).chain(&self.actions) { set_font(hwnd, normal); }
         DeleteObject(self.normal);
         DeleteObject(self.title);
@@ -150,7 +180,13 @@ impl App {
         for (index, width) in widths.into_iter().enumerate() {
             SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, width.max(75) as isize);
         }
-        MoveWindow(self.status, s(28), rect.bottom - s(42), w, s(29), 1);
+        let in_transfer = self.progress.is_some();
+        let progress_width = s(170);
+        let reserved = if in_transfer { progress_width + s(108) } else { 0 };
+        MoveWindow(self.progress_bar, rect.right - s(126) - progress_width, rect.bottom - s(35),
+            progress_width, s(12), 1);
+        MoveWindow(self.cancel_transfer, rect.right - s(114), rect.bottom - s(46), s(86), s(32), 1);
+        MoveWindow(self.status, s(28), rect.bottom - s(42), (w - reserved).max(1), s(29), 1);
         invalidate(hwnd);
     }
 
@@ -186,13 +222,15 @@ impl App {
             let enabled = !self.busy && match index {
                 0 => true,
                 1 => picked.is_some(),
-                _ => picked.is_some_and(|entry| entry.file() || entry.dir()),
+                2 => picked.is_some_and(|entry| entry.file() || entry.dir()),
+                3 => self.directory.is_some(),
+                _ => self.directory.is_some() && !selected(self.list).is_empty(),
             };
             EnableWindow(button, i32::from(enabled));
         }
         for (index, &(button, _)) in self.remote_buttons.iter().enumerate() {
             let root = self.directory.as_ref().is_some_and(|dir| dir.path == "/");
-            EnableWindow(button, i32::from(index == 3 || (!self.busy && !(index == 1 && root))));
+            EnableWindow(button, i32::from((index == 3 && self.stop.is_none()) || (!self.busy && !(index == 1 && root))));
         }
     }
 
@@ -247,13 +285,25 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Event::Failed("SSH 会话已结束。".into()),
         };
+        if let Event::Progress(progress) = event {
+            self.progress = Some(progress);
+            self.update_progress();
+            return;
+        }
         self.busy = false;
         self.pulse = None;
+        self.stop = None;
+        ShowWindow(self.cancel_transfer, SW_HIDE);
         match event {
             Event::Ready(dir) => {
                 self.directory = Some(dir);
                 self.switch(hwnd, true);
                 self.render_directory();
+                if self.fixture_transfer && let Some(entry) = self.directory.as_ref()
+                    .and_then(|dir| dir.entries.iter().find(|entry| entry.name == "archive.bin")).cloned() {
+                    self.launch_transfer(hwnd, Transfer::Download { entries: vec![entry], source: "/".into(),
+                        target: self.profiles.base.clone() });
+                }
             }
             Event::Browsed(dir) => {
                 self.directory = Some(dir);
@@ -271,7 +321,15 @@ impl App {
                 }
                 label(self.status, &format!("{action} · {name}"));
             }
+            Event::Transferred { count, directory } => {
+                if let Some(dir) = directory { self.directory = Some(dir); self.render_directory(); }
+                if let Some(progress) = &mut self.progress { progress.done = progress.count; progress.bytes = progress.total; }
+                self.update_progress();
+                label(self.status, &format!("传输完成 · {count} 个项目"));
+            }
+            Event::Progress(_) => unreachable!(),
             Event::Failed(message) => {
+                self.clear_progress(hwnd);
                 if self.directory.is_none() { self.session = None; }
                 self.selection_changed();
                 label(self.status, message.lines().next().unwrap_or("连接失败"));
@@ -286,6 +344,96 @@ impl App {
             self.busy = true;
             self.selection_changed();
             label(self.status, "正在读取目录…");
+        }
+    }
+
+    unsafe fn clear_progress(&mut self, hwnd: HWND) {
+        if self.progress.take().is_some() {
+            ShowWindow(self.progress_bar, SW_HIDE);
+            ShowWindow(self.cancel_transfer, SW_HIDE);
+            self.layout(hwnd);
+        }
+    }
+
+    unsafe fn launch_transfer(&mut self, hwnd: HWND, transfer: Transfer) {
+        if self.busy { return; }
+        let (Some(worker), Some(dir)) = (&self.session, &self.directory) else { return; };
+        let stop = Stop::default();
+        if worker.commands.send(Command::Transfer { current: dir.path.clone(), transfer, stop: stop.clone() }).is_err() { return; }
+        self.stop = Some(stop);
+        self.busy = true;
+        self.progress = Some(Progress { item: "正在扫描…".into(), bytes: 0, total: 0, done: 0, count: 0 });
+        self.shown_progress = 0;
+        SendMessageW(self.progress_bar, PBM_SETPOS, 0, 0);
+        ShowWindow(self.progress_bar, SW_SHOW);
+        ShowWindow(self.cancel_transfer, SW_SHOW);
+        EnableWindow(self.cancel_transfer, 1);
+        self.layout(hwnd);
+        self.selection_changed();
+        self.update_progress();
+    }
+
+    unsafe fn update_progress(&self) {
+        if let Some(p) = &self.progress {
+            if self.stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                label(self.status, "正在取消传输…");
+            } else if p.count == 0 {
+                label(self.status, &p.item);
+            } else {
+                label(self.status, &format!("{} / {} · {} / {} · {}", p.done, p.count, bytes(p.bytes), bytes(p.total), p.item));
+            }
+        }
+    }
+
+    unsafe fn tick_progress(&mut self) {
+        let Some(p) = &self.progress else { return; };
+        let target = if p.total > 0 { (10_000.0 * p.bytes as f64 / p.total as f64).min(10_000.0) as u32 }
+            else if p.count > 0 { (10_000 * p.done / p.count) as u32 } else { 0 };
+        if target != self.shown_progress {
+            self.shown_progress = if animations() && target > self.shown_progress {
+                self.shown_progress + (target - self.shown_progress).div_ceil(2)
+            } else { target };
+            SendMessageW(self.progress_bar, PBM_SETPOS, self.shown_progress as usize, 0);
+        }
+    }
+
+    unsafe fn transfer_command(&mut self, hwnd: HWND, id: u16) {
+        if id == CANCEL_TRANSFER {
+            if let Some(stop) = &self.stop { stop.store(true, Ordering::Relaxed); }
+            EnableWindow(self.cancel_transfer, 0);
+            self.update_progress();
+            return;
+        }
+        if self.busy { return; }
+        let Some(dir) = &self.directory else { return; };
+        let operation = if id == DOWNLOAD {
+            let entries: Vec<_> = selected(self.list).into_iter().filter_map(|i| dir.entries.get(i).cloned()).collect();
+            if entries.is_empty() { return; }
+            drop_target::select_folder(hwnd).map(|target| Transfer::Download { entries, target, source: dir.path.clone() })
+        } else {
+            choose_upload(hwnd).map(|path| Transfer::Upload { paths: vec![path], target: dir.path.clone() })
+        };
+        if let Some(transfer) = operation { self.launch_transfer(hwnd, transfer); }
+    }
+
+    unsafe fn drop_directory(&self, point: POINT) -> Option<usize> {
+        let dir = self.directory.as_ref()?;
+        let mut hit = LVHITTESTINFO { pt: point, ..Default::default() };
+        ScreenToClient(self.list, &mut hit.pt);
+        let index = SendMessageW(self.list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+        usize::try_from(index).ok().filter(|i| dir.entries.get(*i).is_some_and(remote::Entry::dir))
+    }
+
+    unsafe fn drag_state(&mut self, hwnd: HWND, drag: Option<Option<usize>>) {
+        if self.drag != drag {
+            self.drag = drag;
+            label(self.status, &match drag {
+                Some(Some(index)) => format!("释放以上传到 {}", self.directory.as_ref().unwrap().entries[index].name),
+                Some(None) => "释放以上传到当前目录".into(),
+                None => self.directory.as_ref().map(|d| format!("已连接 · {} 个项目", d.entries.len())).unwrap_or_default(),
+            });
+            invalidate(self.list);
+            invalidate(hwnd);
         }
     }
 
@@ -337,7 +485,8 @@ impl App {
     unsafe fn command(&mut self, hwnd: HWND, id: u16) {
         if let Some(dir) = &self.directory {
             match id {
-                BACK => {
+                BACK if self.stop.is_none() => {
+                    self.clear_progress(hwnd);
                     self.session = None;
                     self.directory = None;
                     self.filtered.clear();
@@ -346,6 +495,7 @@ impl App {
                     self.populate();
                 }
                 CREATE_FILE | RENAME | COPY => self.mutate(hwnd, id),
+                UPLOAD | DOWNLOAD | CANCEL_TRANSFER => self.transfer_command(hwnd, id),
                 UP => self.browse(remote::parent(&dir.path).to_owned()),
                 REFRESH => self.browse(dir.path.clone()),
                 GO => {
@@ -396,6 +546,25 @@ impl App {
     }
 }
 
+unsafe fn choose_upload(hwnd: HWND) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    let mut path = vec![0; 32768];
+    let title = wide("选择要上传的文件");
+    let mut picker = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFile: path.as_mut_ptr(),
+        nMaxFile: path.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if GetOpenFileNameW(&mut picker) == 0 { return None; }
+    let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
+    Some(PathBuf::from(OsString::from_wide(&path[..end])))
+}
+
 fn bytes(size: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = size as f64;
@@ -444,11 +613,27 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             WM_TIMER if wp == POLL => {
                 app.poll(hwnd);
+                app.tick_progress();
                 if let Some((_, time)) = app.pulse {
                     if time.elapsed().as_millis() >= 200 { app.pulse = None; }
                     invalidate(app.list);
                 }
                 return 0;
+            }
+            drop_target::DRAG if app.directory.is_some() && !app.busy => {
+                let item = app.drop_directory(*(lp as *const POINT));
+                app.drag_state(hwnd, Some(item));
+                return 1;
+            }
+            drop_target::LEAVE => { app.drag_state(hwnd, None); return 0; }
+            drop_target::DROP if !app.busy => {
+                let drop = &mut *(lp as *mut drop_target::Files);
+                let selected = app.drop_directory(drop.point);
+                if let Some(dir) = &app.directory {
+                    let target = selected.map(|i| remote::join(&dir.path, &dir.entries[i].name)).unwrap_or_else(|| dir.path.clone());
+                    app.launch_transfer(hwnd, Transfer::Upload { paths: std::mem::take(&mut drop.paths), target });
+                    return 1;
+                }
             }
             WM_CONTEXTMENU if wp as HWND == app.list => { app.context_menu(hwnd, lp); return 0; }
             WM_DRAWITEM => {
@@ -477,6 +662,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                                     let background = if draw.nmcd.dwItemSpec % 2 == 0 { PANEL } else { CANVAS };
                                     draw.clrTextBk = app.pulse.filter(|(index, _)| *index == draw.nmcd.dwItemSpec)
                                         .map_or(background, |(_, start)| blend(background, BLUSH, 1.0-(start.elapsed().as_secs_f32()/0.2).min(1.0)));
+                                    if app.drag.flatten() == Some(draw.nmcd.dwItemSpec) { draw.clrTextBk = BLUSH; }
                                     return CDRF_NEWFONT as isize;
                                 }
                                 _ => {}
@@ -523,10 +709,23 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let mut subtitle = RECT { left:s(30), top:s(68), right:s(580), bottom:s(92) };
                 paint_text(dc, &mut subtitle, if remote { &app.session_name } else { "SSH / SFTP" },
                     app.normal, MUTED, DT_SINGLELINE | DT_VCENTER);
+                if app.drag.is_some() {
+                    let mut bounds = RECT::default();
+                    GetWindowRect(app.list, &mut bounds);
+                    MapWindowPoints(null_mut(), hwnd, (&mut bounds as *mut RECT).cast(), 2);
+                    InflateRect(&mut bounds, 2, 2);
+                    let brush = CreateSolidBrush(ROSE);
+                    FrameRect(dc, &bounds, brush);
+                    DeleteObject(brush);
+                }
                 EndPaint(hwnd, &paint);
                 return 0;
             }
-            WM_DESTROY => { PostQuitMessage(0); return 0; }
+            WM_DESTROY => { app.registration.take(); PostQuitMessage(0); return 0; }
+            WM_CLOSE if app.stop.is_some() => {
+                app.transfer_command(hwnd, CANCEL_TRANSFER);
+                return 0;
+            }
             _ => {}
         }
     }
@@ -541,6 +740,7 @@ fn verify_port() -> Option<u16> {
 
 pub fn run() -> io::Result<()> {
     unsafe {
+        let _ole = drop_target::Ole::init()?;
         let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS };
         InitCommonControlsEx(&controls);

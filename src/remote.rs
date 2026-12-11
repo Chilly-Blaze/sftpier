@@ -1,4 +1,4 @@
-use crate::config::{Profile, atomic_json};
+use crate::{config::{Profile, atomic_json}, transfer::{self, Progress, Stop, Transfer}};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ssh2::{ErrorCode, FileStat, HashType, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 use std::{
@@ -51,8 +51,8 @@ pub fn failure(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     io::Error::other(message.into()).into()
 }
 
-struct Remote {
-    sftp: Sftp,
+pub struct Remote {
+    pub(crate) sftp: Sftp,
     _session: Session,
 }
 
@@ -85,7 +85,7 @@ impl Remote {
         Ok(Directory { path, entries, skipped })
     }
 
-    fn exclusive(&self, path: &str, mode: i32) -> Result<ssh2::File> {
+    pub(crate) fn exclusive(&self, path: &str, mode: i32) -> Result<ssh2::File> {
         Ok(self.sftp.open_mode(path, OpenFlags::WRITE | OpenFlags::EXCLUSIVE, mode, OpenType::File)?)
     }
 
@@ -163,7 +163,7 @@ impl Remote {
         Ok(())
     }
 
-    fn entries(&self, path: &str) -> Result<(Vec<Entry>, usize)> {
+    pub(crate) fn entries(&self, path: &str) -> Result<(Vec<Entry>, usize)> {
         let mut handle = self.sftp.opendir(Path::new(path))?;
         let mut entries = Vec::new();
         let mut skipped = 0;
@@ -253,12 +253,15 @@ pub enum Mutation {
 pub enum Command {
     Browse(String),
     Mutate { directory: String, action: Mutation },
+    Transfer { current: String, transfer: Transfer, stop: Stop },
 }
 
 pub enum Event {
     Ready(Directory),
     Browsed(Directory),
     Changed { directory: Directory, name: String, action: &'static str },
+    Progress(Progress),
+    Transferred { count: usize, directory: Option<Directory> },
     Failed(String),
 }
 
@@ -287,6 +290,12 @@ impl Worker {
                     Command::Browse(path) => match remote.browse(&path) {
                         Ok(dir) => Event::Browsed(dir),
                         Err(e) => Event::Failed(format!("无法打开 {path}：{e}")),
+                    },
+                    Command::Transfer { current, transfer, stop } => match transfer::run(&remote, transfer, &stop, |progress| {
+                        let _ = outbox.send(Event::Progress(progress));
+                    }) {
+                        Ok(count) => Event::Transferred { count, directory: remote.browse(&current).ok() },
+                        Err(e) => Event::Failed(format!("传输：{e}")),
                     },
                     Command::Mutate { directory, action } => match remote.mutate(&directory, action) {
                         Ok((name, action)) => match remote.browse(&directory) {
@@ -364,12 +373,33 @@ mod tests {
             remote.sftp.rmdir(Path::new(&join(&test_dir, name))).unwrap();
         }
         remote.sftp.rmdir(Path::new(&test_dir)).unwrap();
+        let upload_name = format!("本地项目-{}", std::process::id());
+        let send = path.join(&upload_name);
+        fs::create_dir(&send).unwrap();
+        fs::write(send.join("upload.txt"), b"nested transfer").unwrap();
+        let stop = Stop::default();
+        let mut last = None;
+        assert_eq!(transfer::run(&remote, Transfer::Upload { paths: vec![send], target: "/".into() }, &stop,
+            |p| last = Some(p)).unwrap(), 2);
+        assert_eq!(last.unwrap().bytes, 15);
+        let save = path.join("download");
+        fs::create_dir(&save).unwrap();
+        let entries = remote.browse("/").unwrap().entries.into_iter()
+            .filter(|entry| [upload_name.as_str(), "README.txt"].contains(&entry.name.as_str())).collect::<Vec<_>>();
+        assert_eq!(transfer::run(&remote, Transfer::Download { entries: entries.clone(), source: "/".into(),
+            target: save.clone() }, &stop, |_| {}).unwrap(), 3);
+        assert_eq!(fs::read(save.join(&upload_name).join("upload.txt")).unwrap(), b"nested transfer");
+        assert_eq!(fs::read(save.join("README.txt")).unwrap(), b"SftPier loopback\n");
+        assert!(transfer::run(&remote, Transfer::Download { entries, source: "/".into(), target: save },
+            &stop, |_| {}).is_err());
+        remote.sftp.unlink(Path::new(&format!("/{upload_name}/upload.txt"))).unwrap();
+        remote.sftp.rmdir(Path::new(&format!("/{upload_name}"))).unwrap();
         let known = path.join("known-hosts.json");
         let original = fs::read_to_string(&known).unwrap();
         assert!(original.contains("SHA256:"));
         fs::write(&known, format!("{{\"[127.0.0.1]:{port}\":\"SHA256:untrusted\"}}")).unwrap();
         assert!(Remote::connect(&profile, &path).err().unwrap().to_string().contains("已变更"));
         fs::remove_file(known).unwrap();
-        fs::remove_dir(path).unwrap();
+        fs::remove_dir_all(path).unwrap();
     }
 }
