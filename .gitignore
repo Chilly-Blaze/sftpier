@@ -1,0 +1,8 @@
+/target/
+/.cargo-home/
+/.work/
+/SftPier-data/
+*.local.ps1
+*.pem
+*.ppk
+.env
