@@ -3,6 +3,7 @@
 mod config;
 mod dialog;
 mod drop_target;
+mod editor;
 mod remote;
 mod transfer;
 mod ui;

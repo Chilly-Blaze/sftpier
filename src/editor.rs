@@ -1,0 +1,393 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use crate::{
+    remote::{Remote, Result, failure, join, parent},
+    transfer::{Stop, local_child, stream},
+    win::wide,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use ssh2::Session;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::Threading::WaitForSingleObject,
+    UI::{Shell::*, WindowsAndMessaging::*},
+};
+
+type Hash = [u8; 32];
+const SETTLE: Duration = Duration::from_millis(650);
+const STARTUP: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision {
+    modified: SystemTime,
+    len: u64,
+    hash: Hash,
+}
+
+#[derive(Clone, Serialize)]
+struct Recovery {
+    remote: String,
+    #[serde(skip)]
+    name: String,
+}
+
+pub struct Editing {
+    recovery: Recovery,
+    folder: PathBuf,
+    file: PathBuf,
+    process: EditorProcess,
+    start: Instant,
+    last: Revision,
+    candidate: Option<(Revision, Instant)>,
+    changed_at: Instant,
+    was_locked: bool,
+    saw_window: bool,
+    closed_at: Option<Instant>,
+    finish: bool,
+    retry_at: Instant,
+    last_error: String,
+}
+
+pub enum Update {
+    Waiting,
+    Saved(String),
+    Failed(String),
+    Finished(String),
+}
+
+impl Editing {
+    pub fn start(remote: &Remote, base: &Path, path: String, name: String) -> Result<Self> {
+        Self::open_with(remote, base, path, name, open_default)
+    }
+
+    fn open_with(remote: &Remote, base: &Path, path: String, name: String,
+        opener: impl FnOnce(&Path) -> Result<EditorProcess>) -> Result<Self> {
+        if !supported(&name) {
+            return Err(failure("请使用“下载所选”打开此类型。直接打开支持常见文档、文本和图像。"));
+        }
+        if !remote.sftp.lstat(Path::new(&path))?.is_file() {
+            return Err(failure("只能打开普通文件。"));
+        }
+        let base = base.join("edits");
+        fs::create_dir_all(&base)?;
+        let folder = base.join(unique_id());
+        fs::create_dir(&folder)?;
+        let result = (|| {
+            let contents = folder.join("file");
+            fs::create_dir(&contents)?;
+            let file = local_child(&contents, &name)?;
+            let mut input = remote.sftp.open(Path::new(&path))?;
+            let mut output = OpenOptions::new().write(true).create_new(true).open(&file)?;
+            stream(&mut input, &mut output, &Stop::default(), &mut |_| {})?;
+            output.sync_all()?;
+            drop(output);
+            let last = revision(&file)?;
+            let recovery = Recovery { remote: path, name };
+            crate::config::atomic_json(&folder.join("recovery.json"), &recovery)?;
+            let process = opener(&file)?;
+            let now = Instant::now();
+            Ok(Self { recovery, folder: folder.clone(), file, process, start: now, last,
+                candidate: None, changed_at: now, was_locked: false, saw_window: false,
+                closed_at: None, finish: false, retry_at: now, last_error: String::new() })
+        })();
+        if result.is_err() { let _ = fs::remove_dir_all(folder); }
+        result
+    }
+
+    pub fn finish(&mut self) {
+        self.finish = true;
+    }
+
+    pub fn poll(&mut self, remote: &Remote) -> Update {
+        match self.step(remote) {
+            Ok(update) => update,
+            Err(e) => {
+                self.retry_at = Instant::now() + Duration::from_secs(2);
+                let message = format!("{} · 本地副本：{}", e, self.file.display());
+                if self.last_error == message { return Update::Waiting; }
+                self.last_error.clone_from(&message);
+                Update::Failed(message)
+            }
+        }
+    }
+
+    fn step(&mut self, remote: &Remote) -> Result<Update> {
+        let now = Instant::now();
+        if now < self.retry_at { return Ok(Update::Waiting); }
+
+        let window = editor_window(&self.recovery.name);
+        self.saw_window |= window;
+        let unoccupied = OpenOptions::new().read(true).share_mode(0).open(&self.file).is_ok();
+        self.was_locked |= !unoccupied;
+        let current = match revision(&self.file) {
+            Ok(current) => current,
+            Err(e) if !unoccupied && matches!(e.raw_os_error(), Some(2 | 5 | 32 | 33)) => {
+                self.candidate = None;
+                self.closed_at = None;
+                return Ok(Update::Waiting);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if current != self.last && !self.candidate.is_some_and(|(r, _)| r == current) {
+            self.changed_at = now;
+            self.candidate = Some((current, now));
+        }
+        if current.hash != self.last.hash {
+            if !self.candidate.is_some_and(|(_, at)| at.elapsed() >= SETTLE) {
+                return Ok(Update::Waiting);
+            }
+            self.upload(remote, current)?;
+            self.last = current;
+            self.candidate = None;
+            self.last_error.clear();
+            return Ok(Update::Saved(self.recovery.name.clone()));
+        }
+        self.last = current;
+        self.candidate = None;
+
+        let tracked_closed = if self.saw_window {
+            !window
+        } else if self.process.running().is_some() {
+            self.process.running() == Some(false)
+        } else {
+            self.was_locked
+        };
+        if !unoccupied || (!self.finish && (!tracked_closed || now.duration_since(self.start) < STARTUP)) {
+            self.closed_at = None;
+            return Ok(Update::Waiting);
+        }
+        let ready = *self.closed_at.get_or_insert(now);
+        if now.duration_since(ready) < SETTLE || now.duration_since(self.changed_at) < SETTLE {
+            return Ok(Update::Waiting);
+        }
+        self.clean()?;
+        Ok(Update::Finished(self.recovery.name.clone()))
+    }
+
+    fn upload(&mut self, remote: &Remote, current: Revision) -> Result<()> {
+        let mut local = File::open(&self.file)?;
+        let temp = join(parent(&self.recovery.remote), &format!(".sftpier-{}.pending", unique_id()));
+        let stat = remote.sftp.lstat(Path::new(&self.recovery.remote))?;
+        if !stat.is_file() { return Err(failure("服务器上的原文件已被替换。")); }
+        let output = remote.exclusive(&temp, 0o600)?;
+        let result = (|| {
+            let mut output = output;
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0u8; 128 * 1024];
+            loop {
+                let n = local.read(&mut buffer)?;
+                if n == 0 { break; }
+                output.write_all(&buffer[..n])?;
+                hash.update(&buffer[..n]);
+            }
+            output.close()?;
+            if Hash::from(hash.finalize()) != current.hash {
+                return Err(failure("文件仍在保存，稍后重试。"));
+            }
+            let source = &self.recovery.remote;
+            if digest(remote.sftp.open(Path::new(source))?)? != self.last.hash {
+                return Err(failure("远端内容已修改，保留本地副本以免覆盖。"));
+            }
+            remote.sftp.setstat(Path::new(&temp), ssh2::FileStat {
+                size: None, uid: None, gid: None, perm: stat.perm.map(|mode| mode & 0o777),
+                atime: None, mtime: None,
+            })?;
+            atomic_replace(&remote.session, &temp, source)
+        })();
+        if result.is_err() {
+            let _ = remote.sftp.unlink(Path::new(&temp));
+        }
+        result
+    }
+
+    fn clean(&self) -> io::Result<()> {
+        fs::remove_dir_all(&self.folder)
+    }
+}
+
+fn supported(name: &str) -> bool {
+    Path::new(name).extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        matches!(ext.to_ascii_lowercase().as_str(),
+            "txt" | "log" | "md" | "csv" | "tsv" | "json" | "toml" | "yaml" | "yml" | "xml" |
+            "ini" | "conf" | "cfg" | "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" |
+            "tif" | "tiff" | "pdf")
+    })
+}
+
+fn unique_id() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("{:x}-{stamp:x}-{:x}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed))
+}
+
+fn digest(mut input: impl Read) -> io::Result<Hash> {
+    let mut hash = Sha256::new();
+    io::copy(&mut input, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+fn revision(path: &Path) -> io::Result<Revision> {
+    let mut input = File::open(path)?;
+    let meta = input.metadata()?;
+    let hash = digest(&mut input)?;
+    Ok(Revision { modified: meta.modified()?, len: meta.len(), hash })
+}
+
+struct EditorProcess(isize);
+
+impl EditorProcess {
+    fn running(&self) -> Option<bool> {
+        if self.0 == 0 { return None; }
+        match unsafe { WaitForSingleObject(self.0 as HANDLE, 0) } {
+            WAIT_OBJECT_0 => Some(false),
+            WAIT_TIMEOUT => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for EditorProcess {
+    fn drop(&mut self) {
+        if self.0 != 0 { unsafe { CloseHandle(self.0 as HANDLE); } }
+    }
+}
+
+fn open_default(path: &Path) -> Result<EditorProcess> {
+    let file: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let directory: Vec<_> = path.parent().unwrap().as_os_str().encode_wide().chain(Some(0)).collect();
+    let verb = wide("open");
+    unsafe {
+        let _ole = crate::drop_target::Ole::init()?;
+        let mut launch = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: verb.as_ptr(), lpFile: file.as_ptr(), lpDirectory: directory.as_ptr(),
+            nShow: SW_SHOWNORMAL, ..Default::default()
+        };
+        if ShellExecuteExW(&mut launch) == 0 {
+            return Err(failure(format!("无法用 Windows 文件关联打开：{}", io::Error::last_os_error())));
+        }
+        Ok(EditorProcess(launch.hProcess as isize))
+    }
+}
+
+fn editor_window(name: &str) -> bool {
+    unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> windows_sys::core::BOOL {
+        if IsWindowVisible(hwnd) == 0 { return 1; }
+        let data = &mut *(param as *mut (&str, bool));
+        let n = GetWindowTextLengthW(hwnd);
+        if n <= 0 { return 1; }
+        let mut title = vec![0; n as usize + 1];
+        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        if String::from_utf16_lossy(&title[..n as usize]).contains(data.0) {
+            data.1 = true;
+            return 0;
+        }
+        1
+    }
+    let mut match_window = (name, false);
+    unsafe { EnumWindows(Some(find), (&mut match_window as *mut (&str, bool)) as isize); }
+    match_window.1
+}
+
+// Libssh2's Rust wrapper lacks the OpenSSH atomic rename API. Use a separate SFTP
+// subsystem channel so the ordinary SFTP handle never sees these packets.
+fn atomic_replace(session: &Session, from: &str, to: &str) -> Result<()> {
+    let mut channel = session.channel_session()?;
+    channel.subsystem("sftp")?;
+    packet(&mut channel, &[1, 0, 0, 0, 3])?;
+    if receive(&mut channel)?.first() != Some(&2) {
+        return Err(failure("SFTP 原子替换通道初始化失败。"));
+    }
+    let mut request = vec![200, 0, 0, 0, 1];
+    for value in ["posix-rename@openssh.com", from, to] {
+        request.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        request.extend_from_slice(value.as_bytes());
+    }
+    packet(&mut channel, &request)?;
+    let reply = receive(&mut channel)?;
+    if !reply.starts_with(&[101, 0, 0, 0, 1]) || reply.len() < 9 {
+        return Err(failure("服务器返回了无效的 SFTP 替换响应。"));
+    }
+    let status = u32::from_be_bytes(reply[5..9].try_into().unwrap());
+    if status == 0 { Ok(()) } else { Err(failure(format!("服务器拒绝原子替换（SFTP {status}）。"))) }
+}
+
+fn packet(out: &mut impl Write, payload: &[u8]) -> io::Result<()> {
+    out.write_all(&(payload.len() as u32).to_be_bytes())?;
+    out.write_all(payload)?;
+    out.flush()
+}
+
+fn receive(input: &mut impl Read) -> Result<Vec<u8>> {
+    let mut n = [0; 4];
+    input.read_exact(&mut n)?;
+    let n = u32::from_be_bytes(n) as usize;
+    if !(1..=64 * 1024).contains(&n) { return Err(failure("SFTP 响应长度无效。")); }
+    let mut payload = vec![0; n];
+    input.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Profile;
+    use zeroize::Zeroizing;
+
+    #[test]
+    #[ignore = "requires project-local loopback SFTP fixture"]
+    fn edited_content_is_uploaded_conflicts_are_preserved_and_read_only_is_cleaned() {
+        let port = std::env::var("SFTPIER_FIXTURE_PORT").unwrap().parse().unwrap();
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".work").join(format!("edit-test-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let profile = Profile::new("test".into(), "127.0.0.1".into(), port, "fixture".into(), "/".into(),
+            Zeroizing::new("loopback-fixture".into()), None).unwrap();
+        let remote = Remote::connect(&profile, &base).unwrap();
+        let name = format!("editing-{}.txt", std::process::id());
+        let target = join("/", &name);
+        let mut file = remote.exclusive(&target, 0o600).unwrap();
+        file.write_all(b"one").unwrap();
+        file.close().unwrap();
+        let mut edit = Editing::open_with(&remote, &base, target.clone(), name.clone(), |_| Ok(EditorProcess(0))).unwrap();
+        fs::write(&edit.file, b"two").unwrap();
+        assert!(matches!(edit.poll(&remote), Update::Waiting));
+        edit.candidate.as_mut().unwrap().1 -= SETTLE;
+        assert!(matches!(edit.poll(&remote), Update::Saved(_)));
+        assert_eq!(digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(), Hash::from(Sha256::digest(b"two")));
+        edit.finish();
+        assert!(matches!(edit.poll(&remote), Update::Waiting));
+        edit.changed_at -= SETTLE;
+        edit.closed_at.as_mut().map(|stamp| *stamp -= SETTLE);
+        assert!(matches!(edit.poll(&remote), Update::Finished(_)));
+        assert!(!edit.file.exists());
+        let mut viewer = Editing::open_with(&remote, &base, target.clone(), name.clone(), |_| Ok(EditorProcess(0))).unwrap();
+        viewer.finish();
+        assert!(matches!(viewer.poll(&remote), Update::Waiting));
+        viewer.changed_at -= SETTLE;
+        viewer.closed_at.as_mut().map(|stamp| *stamp -= SETTLE);
+        assert!(matches!(viewer.poll(&remote), Update::Finished(_)));
+        assert_eq!(digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(), Hash::from(Sha256::digest(b"two")));
+        let mut conflict = Editing::open_with(&remote, &base, target.clone(), name, |_| Ok(EditorProcess(0))).unwrap();
+        let mut outside = remote.sftp.create(Path::new(&target)).unwrap();
+        outside.write_all(b"outside").unwrap();
+        outside.close().unwrap();
+        fs::write(&conflict.file, b"local").unwrap();
+        assert!(matches!(conflict.poll(&remote), Update::Waiting));
+        conflict.candidate.as_mut().unwrap().1 -= SETTLE;
+        assert!(matches!(conflict.poll(&remote), Update::Failed(_)));
+        assert_eq!(fs::read(&conflict.file).unwrap(), b"local");
+        assert_eq!(digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(), Hash::from(Sha256::digest(b"outside")));
+        remote.sftp.unlink(Path::new(&target)).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+}

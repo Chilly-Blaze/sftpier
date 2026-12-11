@@ -30,9 +30,11 @@ const COPY: u16 = 117;
 const UPLOAD: u16 = 118;
 const DOWNLOAD: u16 = 119;
 const CANCEL_TRANSFER: u16 = 120;
+const OPEN: u16 = 121;
+const END_EDIT: u16 = 122;
 const ACTIONS: &[(u16, &str, i32)] = &[
     (CREATE_FILE, "＋ 新建文件", 113), (RENAME, "重命名", 85), (COPY, "原地复制", 98),
-    (UPLOAD, "上传文件", 94), (DOWNLOAD, "下载所选", 98),
+    (UPLOAD, "上传文件", 88), (DOWNLOAD, "下载所选", 90), (OPEN, "打开", 66),
 ];
 const REMOTE_BUTTONS: [(u16, &str, i32); 4] =
     [(GO, "转到", 62), (UP, "↑ 上级", 76), (REFRESH, "刷新", 70), (BACK, "返回连接", 106)];
@@ -63,6 +65,10 @@ struct App {
     shown_progress: u32,
     drag: Option<Option<usize>>,
     fixture_transfer: bool,
+    fixture_edit: bool,
+    editing: bool,
+    edit_status: String,
+    end_edit: HWND,
     normal: HFONT,
     title: HFONT,
     canvas: HBRUSH,
@@ -99,6 +105,8 @@ impl App {
         SendMessageW(progress_bar, PBM_SETBKCOLOR, 0, BLUSH as isize);
         let cancel_transfer = button(hwnd, CANCEL_TRANSFER, "取消传输");
         ShowWindow(cancel_transfer, SW_HIDE);
+        let end_edit = button(hwnd, END_EDIT, "结束编辑");
+        ShowWindow(end_edit, SW_HIDE);
         let registration = drop_target::Registration::register(list, hwnd);
         let mut app = Self {
             list,
@@ -123,6 +131,10 @@ impl App {
             shown_progress: 0,
             drag: None,
             fixture_transfer: std::env::args().nth(3).as_deref() == Some("transfers"),
+            fixture_edit: std::env::args().nth(3).as_deref() == Some("edit"),
+            editing: false,
+            edit_status: String::new(),
+            end_edit,
             normal: null_mut(),
             title: null_mut(),
             canvas: CreateSolidBrush(CANVAS),
@@ -140,6 +152,7 @@ impl App {
         set_font(self.search, normal);
         set_font(self.path, normal);
         set_font(self.cancel_transfer, normal);
+        set_font(self.end_edit, normal);
         for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons).chain(&self.actions) { set_font(hwnd, normal); }
         DeleteObject(self.normal);
         DeleteObject(self.title);
@@ -182,7 +195,8 @@ impl App {
         }
         let in_transfer = self.progress.is_some();
         let progress_width = s(170);
-        let reserved = if in_transfer { progress_width + s(108) } else { 0 };
+        let reserved = if in_transfer { progress_width + s(108) } else if self.editing { s(98) } else { 0 };
+        MoveWindow(self.end_edit, rect.right - s(114), rect.bottom - s(46), s(86), s(32), 1);
         MoveWindow(self.progress_bar, rect.right - s(126) - progress_width, rect.bottom - s(35),
             progress_width, s(12), 1);
         MoveWindow(self.cancel_transfer, rect.right - s(114), rect.bottom - s(46), s(86), s(32), 1);
@@ -224,13 +238,14 @@ impl App {
                 1 => picked.is_some(),
                 2 => picked.is_some_and(|entry| entry.file() || entry.dir()),
                 3 => self.directory.is_some(),
-                _ => self.directory.is_some() && !selected(self.list).is_empty(),
+                4 => self.directory.is_some() && !selected(self.list).is_empty(),
+                _ => !self.editing && picked.is_some_and(remote::Entry::file),
             };
             EnableWindow(button, i32::from(enabled));
         }
         for (index, &(button, _)) in self.remote_buttons.iter().enumerate() {
             let root = self.directory.as_ref().is_some_and(|dir| dir.path == "/");
-            EnableWindow(button, i32::from((index == 3 && self.stop.is_none()) || (!self.busy && !(index == 1 && root))));
+            EnableWindow(button, i32::from(if index == 3 { self.stop.is_none() && !self.editing && !self.busy } else { !self.busy && !(index == 1 && root) }));
         }
     }
 
@@ -274,7 +289,8 @@ impl App {
         SendMessageW(self.list, WM_SETREDRAW, 1, 0);
         invalidate(self.list);
         let skipped = if dir.skipped == 0 { String::new() } else { format!(" · {} 个名称无法显示", dir.skipped) };
-        label(self.status, &format!("已连接 · {} 个项目{skipped}", dir.entries.len()));
+        if self.editing { label(self.status, &self.edit_status); }
+        else { label(self.status, &format!("已连接 · {} 个项目{skipped}", dir.entries.len())); }
         self.selection_changed();
     }
 
@@ -290,6 +306,29 @@ impl App {
             self.update_progress();
             return;
         }
+        match &event {
+            Event::EditSaved(name) => {
+                self.edit_status = format!("已回传 · {name}");
+                if self.stop.is_none() { label(self.status, &self.edit_status); }
+                return;
+            }
+            Event::EditFinished(name) => {
+                self.editing = false;
+                self.edit_status.clear();
+                ShowWindow(self.end_edit, SW_HIDE);
+                self.layout(hwnd);
+                self.selection_changed();
+                label(self.status, &format!("编辑结束 · 已清理 {name}"));
+                return;
+            }
+            Event::EditFailed(message) => {
+                self.edit_status.clone_from(message);
+                if self.stop.is_none() { label(self.status, message); }
+                error(hwnd, message);
+                return;
+            }
+            _ => {}
+        }
         self.busy = false;
         self.pulse = None;
         self.stop = None;
@@ -299,6 +338,9 @@ impl App {
                 self.directory = Some(dir);
                 self.switch(hwnd, true);
                 self.render_directory();
+                if self.fixture_edit {
+                    self.open_file("SftPier-verify-edit.txt");
+                }
                 if self.fixture_transfer && let Some(entry) = self.directory.as_ref()
                     .and_then(|dir| dir.entries.iter().find(|entry| entry.name == "archive.bin")).cloned() {
                     self.launch_transfer(hwnd, Transfer::Download { entries: vec![entry], source: "/".into(),
@@ -327,7 +369,15 @@ impl App {
                 self.update_progress();
                 label(self.status, &format!("传输完成 · {count} 个项目"));
             }
-            Event::Progress(_) => unreachable!(),
+            Event::EditOpened(name) => {
+                self.editing = true;
+                self.edit_status = format!("正在监视保存 · {name}");
+                label(self.status, &self.edit_status);
+                ShowWindow(self.end_edit, SW_SHOW);
+                self.layout(hwnd);
+                self.selection_changed();
+            }
+            Event::Progress(_) | Event::EditSaved(_) | Event::EditFinished(_) | Event::EditFailed(_) => unreachable!(),
             Event::Failed(message) => {
                 self.clear_progress(hwnd);
                 if self.directory.is_none() { self.session = None; }
@@ -437,6 +487,26 @@ impl App {
         }
     }
 
+    unsafe fn open_file(&mut self, name: &str) {
+        if self.busy || self.editing { return; }
+        let (Some(worker), Some(dir)) = (&self.session, &self.directory) else { return; };
+        if worker.commands.send(Command::Open { directory: dir.path.clone(), name: name.to_owned() }).is_ok() {
+            self.busy = true;
+            self.selection_changed();
+            label(self.status, "正在下载并打开…");
+        }
+    }
+
+    unsafe fn end_edit(&mut self, hwnd: HWND) {
+        if !self.editing { return; }
+        let question = "请先在编辑器内保存需要回传的更改并关闭该文件。确认结束编辑会话？";
+        if MessageBoxW(hwnd, wide(question).as_ptr(), wide("结束编辑").as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES && let Some(worker) = &self.session {
+            let _ = worker.commands.send(Command::FinishEdit);
+            label(self.status, "正在检查最终保存并清理…");
+        }
+    }
+
     unsafe fn chosen(&self) -> Option<&remote::Entry> {
         let dir = self.directory.as_ref()?;
         let indices = selected(self.list);
@@ -485,7 +555,7 @@ impl App {
     unsafe fn command(&mut self, hwnd: HWND, id: u16) {
         if let Some(dir) = &self.directory {
             match id {
-                BACK if self.stop.is_none() => {
+                BACK if self.stop.is_none() && !self.editing && !self.busy => {
                     self.clear_progress(hwnd);
                     self.session = None;
                     self.directory = None;
@@ -496,6 +566,12 @@ impl App {
                 }
                 CREATE_FILE | RENAME | COPY => self.mutate(hwnd, id),
                 UPLOAD | DOWNLOAD | CANCEL_TRANSFER => self.transfer_command(hwnd, id),
+                END_EDIT => self.end_edit(hwnd),
+                OPEN => {
+                    if let Some(entry) = self.chosen().filter(|e| e.file()) {
+                        self.open_file(&entry.name.clone());
+                    }
+                }
                 UP => self.browse(remote::parent(&dir.path).to_owned()),
                 REFRESH => self.browse(dir.path.clone()),
                 GO => {
@@ -504,8 +580,9 @@ impl App {
                     else { self.browse(remote::join(&dir.path, &input)); }
                 }
                 CONNECT => {
-                    if let Some(entry) = selected(self.list).first().and_then(|i| dir.entries.get(*i)) && entry.dir() {
-                        self.browse(remote::join(&dir.path, &entry.name));
+                    if let Some(entry) = self.chosen() {
+                        if entry.dir() { self.browse(remote::join(&dir.path, &entry.name)); }
+                        else if entry.file() { self.open_file(&entry.name.clone()); }
                     }
                 }
                 _ => {}
@@ -722,6 +799,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 return 0;
             }
             WM_DESTROY => { app.registration.take(); PostQuitMessage(0); return 0; }
+            WM_CLOSE if app.editing => {
+                app.end_edit(hwnd);
+                return 0;
+            }
+            WM_CLOSE if app.busy && app.stop.is_none() && app.directory.is_some() => return 0,
             WM_CLOSE if app.stop.is_some() => {
                 app.transfer_command(hwnd, CANCEL_TRANSFER);
                 return 0;

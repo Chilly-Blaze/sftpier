@@ -1,9 +1,10 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','new','remote','remote-new','transfers')][string]$View = 'connections',
+    [ValidateSet('connections','new','remote','remote-new','transfers','edit')][string]$View = 'connections',
     [int]$Width = 960,
-    [string]$FixturePort
+    [string]$FixturePort,
+    [switch]$VerifyEdit
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -47,6 +48,16 @@ public static class Capture {
         }, IntPtr.Zero);
         return found;
     }
+    public static IntPtr FindTitle(string exact) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, state) => {
+            if (!IsWindowVisible(h)) return true;
+            var text = new StringBuilder(300); GetWindowText(h, text, 300);
+            if (text.ToString() != exact) return true;
+            found = h; return false;
+        }, IntPtr.Zero);
+        return found;
+    }
     public static string Tree(IntPtr h) {
         var snapshot = new StringBuilder();
         EnumChildWindows(h, (c, state) => {
@@ -75,7 +86,7 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @()
-if ($View -in 'remote','remote-new','transfers') {
+if ($View -in 'remote','remote-new','transfers','edit','edit') {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
 }
@@ -95,6 +106,17 @@ try {
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
     }
     Start-Sleep -Milliseconds 780
+    if ($View -eq 'edit') {
+        $expected = 'SftPier-verify-edit.txt - Notepad'
+        for ($attempt=0; $attempt -lt 50; $attempt++) {
+            $editor = [Capture]::FindTitle($expected)
+            if ($editor -ne [IntPtr]::Zero -and [Capture]::Tree($main).Contains('正在监视保存')) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (!$editor -or $editor -eq [IntPtr]::Zero -or ![Capture]::Tree($main).Contains('正在监视保存')) {
+            throw 'Windows did not open the fixture in Notepad with an active edit session'
+        }
+    }
     if ($View -eq 'remote-new') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]115, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
@@ -122,7 +144,35 @@ try {
             Get-Item -LiteralPath "$name.png"
         } finally { $image.Dispose() }
     } finally { $graphics.Dispose(); $full.Dispose() }
+    if ($View -eq 'edit' -and $VerifyEdit) {
+        $work = Join-Path $root ".work/verify-ui-$FixturePort-$($process.Id)/edits"
+        $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit.txt')
+        if ($file.Count -ne 1) { throw 'Isolated editor file was not found' }
+        [IO.File]::WriteAllText($file[0].FullName, 'saved by the acceptance test')
+        for ($attempt=0; $attempt -lt 60 -and ![Capture]::Tree($main).Contains('已回传'); $attempt++) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (![Capture]::Tree($main).Contains('已回传')) { throw 'Edited content was not uploaded' }
+        [void][Capture]::PostMessage($editor, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
+        for ($attempt=0; $attempt -lt 80; $attempt++) {
+            if (!(Test-Path -LiteralPath $file[0].FullName) -and [Capture]::Tree($main).Contains('已清理')) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ((Test-Path -LiteralPath $file[0].FullName) -or ![Capture]::Tree($main).Contains('已清理')) {
+            throw 'The local edit copy was not removed after closing Notepad'
+        }
+        'Default editor opened and closed, save uploaded, isolated file cleaned'
+    }
 } finally {
+    if ($editor -and $editor -ne [IntPtr]::Zero -and [Capture]::IsWindowVisible($editor)) {
+        [void][Capture]::PostMessage($editor, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
+    }
+    if ($View -eq 'edit' -and !$process.HasExited -and $main) {
+        for ($attempt=0; $attempt -lt 45; $attempt++) {
+            if (![Capture]::Tree($main).Contains('结束编辑')) { break }
+            Start-Sleep -Milliseconds 100
+        }
+    }
     if (!$process.HasExited) {
         if ($handle -and $handle -ne $main) { [void][Capture]::PostMessage($handle, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero) }
         if ($main) { [void][Capture]::PostMessage($main, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero) }

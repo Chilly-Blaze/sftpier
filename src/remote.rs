@@ -1,4 +1,4 @@
-use crate::{config::{Profile, atomic_json}, transfer::{self, Progress, Stop, Transfer}};
+use crate::{config::{Profile, atomic_json}, editor::{Editing, Update}, transfer::{self, Progress, Stop, Transfer}};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ssh2::{ErrorCode, FileStat, HashType, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 use std::{
@@ -53,11 +53,11 @@ pub fn failure(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
 
 pub struct Remote {
     pub(crate) sftp: Sftp,
-    _session: Session,
+    pub(crate) session: Session,
 }
 
 impl Remote {
-    fn connect(profile: &Profile, base: &Path) -> Result<Self> {
+    pub(crate) fn connect(profile: &Profile, base: &Path) -> Result<Self> {
         let stream = dial(profile)?;
         let mut session = Session::new()?;
         session.set_tcp_stream(stream);
@@ -69,7 +69,7 @@ impl Remote {
             .map_err(|e| failure(format!("SSH 认证失败，请编辑连接后重试。{e}")))?;
         drop(password);
         let sftp = session.sftp().map_err(|e| failure(format!("无法启动 SFTP：{e}")))?;
-        Ok(Self { sftp, _session: session })
+        Ok(Self { sftp, session })
     }
 
     fn browse(&self, path: &str) -> Result<Directory> {
@@ -252,6 +252,8 @@ pub enum Mutation {
 
 pub enum Command {
     Browse(String),
+    Open { directory: String, name: String },
+    FinishEdit,
     Mutate { directory: String, action: Mutation },
     Transfer { current: String, transfer: Transfer, stop: Stop },
 }
@@ -261,6 +263,10 @@ pub enum Event {
     Browsed(Directory),
     Changed { directory: Directory, name: String, action: &'static str },
     Progress(Progress),
+    EditOpened(String),
+    EditSaved(String),
+    EditFinished(String),
+    EditFailed(String),
     Transferred { count: usize, directory: Option<Directory> },
     Failed(String),
 }
@@ -285,8 +291,40 @@ impl Worker {
                 Err(e) => { let _ = outbox.send(Event::Failed(e.to_string())); return; }
             };
             if outbox.send(Event::Ready(directory)).is_err() { return; }
-            while let Ok(command) = inbox.recv() {
+            let mut editing: Option<Editing> = None;
+            let mut last_poll = Instant::now();
+            loop {
+                if let Some(edit) = &mut editing && last_poll.elapsed() >= Duration::from_millis(350) {
+                    last_poll = Instant::now();
+                    let event = match edit.poll(&remote) {
+                        Update::Waiting => None,
+                        Update::Saved(name) => Some(Event::EditSaved(name)),
+                        Update::Failed(message) => Some(Event::EditFailed(message)),
+                        Update::Finished(name) => { editing = None; Some(Event::EditFinished(name)) }
+                    };
+                    if let Some(event) = event && outbox.send(event).is_err() { return; }
+                }
+                let command = if editing.is_some() {
+                    match inbox.recv_timeout(Duration::from_millis(350)) {
+                        Ok(command) => command,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                } else {
+                    match inbox.recv() { Ok(command) => command, Err(_) => return }
+                };
                 let event = match command {
+                    Command::Open { directory, name } => {
+                        if editing.is_some() { continue; }
+                        match Editing::start(&remote, &base, join(&directory, &name), name.clone()) {
+                            Ok(edit) => { editing = Some(edit); Event::EditOpened(name) }
+                            Err(e) => Event::Failed(format!("打开失败：{e}")),
+                        }
+                    }
+                    Command::FinishEdit => {
+                        if let Some(edit) = &mut editing { edit.finish(); }
+                        continue;
+                    }
                     Command::Browse(path) => match remote.browse(&path) {
                         Ok(dir) => Event::Browsed(dir),
                         Err(e) => Event::Failed(format!("无法打开 {path}：{e}")),

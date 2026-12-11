@@ -119,6 +119,7 @@ def main():
     (root / "备份").mkdir(exist_ok=True)
     (root / "项目" / "notes.txt").write_text("Nested file\n", encoding="utf-8")
     (root / "README.txt").write_bytes(b"SftPier loopback\n")
+    (root / "SftPier-verify-edit.txt").write_bytes(b"SftPier editor acceptance")
     (root / "settings.json").write_text('{"test": true}\n', encoding="utf-8")
     (root / "report.csv").write_text("item,amount\nOne,1\n", encoding="utf-8")
     (root / "archive.bin").write_bytes(bytes(range(256)) * 64)
