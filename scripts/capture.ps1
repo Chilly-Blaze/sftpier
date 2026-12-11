@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','new','remote','transfers')][string]$View = 'connections',
+    [ValidateSet('connections','new','remote','remote-new','transfers')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort
 )
@@ -75,7 +75,7 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @()
-if ($View -in 'remote','transfers') {
+if ($View -in 'remote','remote-new','transfers') {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
 }
@@ -95,6 +95,11 @@ try {
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
     }
     Start-Sleep -Milliseconds 780
+    if ($View -eq 'remote-new') {
+        [void][Capture]::PostMessage($main, 0x111, [UIntPtr]115, [IntPtr]::Zero)
+        $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+        Start-Sleep -Milliseconds 550
+    }
     [void][Capture]::DwmFlush()
     $frame = [Capture+Rect]::new()
     $bounds = [Capture+Rect]::new()

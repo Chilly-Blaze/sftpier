@@ -1,6 +1,6 @@
 use crate::config::{Profile, atomic_json};
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
-use ssh2::{ErrorCode, FileStat, HashType, Session, Sftp};
+use ssh2::{ErrorCode, FileStat, HashType, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -85,6 +85,84 @@ impl Remote {
         Ok(Directory { path, entries, skipped })
     }
 
+    fn exclusive(&self, path: &str, mode: i32) -> Result<ssh2::File> {
+        Ok(self.sftp.open_mode(path, OpenFlags::WRITE | OpenFlags::EXCLUSIVE, mode, OpenType::File)?)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        match self.sftp.lstat(Path::new(path)) {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.code(), ErrorCode::SFTP(2 | 10)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn mutate(&self, directory: &str, action: Mutation) -> Result<(String, &'static str)> {
+        match action {
+            Mutation::Create(name) => {
+                require_leaf(&name)?;
+                self.exclusive(&join(directory, &name), 0o644)?.close()?;
+                Ok((name, "已新建文件"))
+            }
+            Mutation::Rename { from, to } => {
+                require_leaf(&from)?;
+                require_leaf(&to)?;
+                if from == to { return Ok((to, "名称保持原样")); }
+                let target = join(directory, &to);
+                if self.exists(&target)? { return Err(failure("目标名称已存在。")); }
+                self.sftp.rename(Path::new(&join(directory, &from)), Path::new(&target), Some(RenameFlags::empty()))?;
+                Ok((to, "已重命名"))
+            }
+            Mutation::Copy(name) => {
+                require_leaf(&name)?;
+                let source = join(directory, &name);
+                let stat = self.sftp.lstat(Path::new(&source))?;
+                for index in 1..=10_000 {
+                    let candidate = copy_name(&name, stat.is_dir(), index);
+                    let target = join(directory, &candidate);
+                    if self.exists(&target)? { continue; }
+                    let mut created = Vec::new();
+                    if let Err(e) = self.copy_tree(&source, &target, &mut created, 0) {
+                        for (path, is_dir) in created.iter().rev() {
+                            let _ = if *is_dir { self.sftp.rmdir(Path::new(path)) }
+                                else { self.sftp.unlink(Path::new(path)) };
+                        }
+                        return Err(e);
+                    }
+                    return Ok((candidate, "已复制"));
+                }
+                Err(failure("无法分配副本名称。"))
+            }
+        }
+    }
+
+    fn copy_tree(&self, source: &str, target: &str, created: &mut Vec<(String, bool)>, depth: u32) -> Result<()> {
+        if depth > 256 { return Err(failure("目录嵌套超过 256 层。")); }
+        let stat = self.sftp.lstat(Path::new(source))?;
+        if stat.is_dir() {
+            self.sftp.mkdir(Path::new(target), 0o700)?;
+            created.push((target.to_owned(), true));
+            let (entries, skipped) = self.entries(source)?;
+            if skipped > 0 { return Err(failure("目录包含无法复制的文件名。")); }
+            for entry in entries {
+                self.copy_tree(&join(source, &entry.name), &join(target, &entry.name), created, depth + 1)?;
+            }
+        } else if stat.is_file() {
+            let mut input = self.sftp.open(Path::new(source))?;
+            let mut output = self.exclusive(target, 0o600)?;
+            created.push((target.to_owned(), false));
+            io::copy(&mut input, &mut output)?;
+            output.close()?;
+        } else {
+            return Err(failure(format!("无法复制链接或特殊文件：{source}")));
+        }
+        self.sftp.setstat(Path::new(target), FileStat {
+            size: None, uid: None, gid: None, perm: stat.perm.map(|mode| mode & 0o777),
+            atime: stat.atime, mtime: stat.mtime,
+        })?;
+        Ok(())
+    }
+
     fn entries(&self, path: &str) -> Result<(Vec<Entry>, usize)> {
         let mut handle = self.sftp.opendir(Path::new(path))?;
         let mut entries = Vec::new();
@@ -156,13 +234,31 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path) -> Result<()> 
     }
 }
 
+pub fn require_leaf(name: &str) -> Result<()> {
+    if valid_leaf(name) { Ok(()) } else { Err(failure("请输入有效名称，名称不能包含斜杠。")) }
+}
+
+fn copy_name(name: &str, directory: bool, index: u32) -> String {
+    let (stem, ext) = if directory { (name, "") }
+        else { name.rfind('.').filter(|i| *i > 0).map(|i| name.split_at(i)).unwrap_or((name, "")) };
+    if index == 1 { format!("{stem}_copy{ext}") } else { format!("{stem}_copy_{index}{ext}") }
+}
+
+pub enum Mutation {
+    Create(String),
+    Rename { from: String, to: String },
+    Copy(String),
+}
+
 pub enum Command {
     Browse(String),
+    Mutate { directory: String, action: Mutation },
 }
 
 pub enum Event {
     Ready(Directory),
     Browsed(Directory),
+    Changed { directory: Directory, name: String, action: &'static str },
     Failed(String),
 }
 
@@ -186,10 +282,19 @@ impl Worker {
                 Err(e) => { let _ = outbox.send(Event::Failed(e.to_string())); return; }
             };
             if outbox.send(Event::Ready(directory)).is_err() { return; }
-            while let Ok(Command::Browse(path)) = inbox.recv() {
-                let event = match remote.browse(&path) {
-                    Ok(dir) => Event::Browsed(dir),
-                    Err(e) => Event::Failed(format!("无法打开 {path}：{e}")),
+            while let Ok(command) = inbox.recv() {
+                let event = match command {
+                    Command::Browse(path) => match remote.browse(&path) {
+                        Ok(dir) => Event::Browsed(dir),
+                        Err(e) => Event::Failed(format!("无法打开 {path}：{e}")),
+                    },
+                    Command::Mutate { directory, action } => match remote.mutate(&directory, action) {
+                        Ok((name, action)) => match remote.browse(&directory) {
+                            Ok(directory) => Event::Changed { directory, name, action },
+                            Err(e) => Event::Failed(format!("{action} {name}，刷新失败：{e}")),
+                        },
+                        Err(e) => Event::Failed(format!("远程操作失败：{e}")),
+                    },
                 };
                 if outbox.send(event).is_err() { return; }
             }
@@ -228,6 +333,37 @@ mod tests {
         assert_eq!(dir.path, "/");
         assert!(dir.entries.iter().any(|entry| entry.dir() && entry.name == "项目"));
         assert!(dir.entries.iter().any(|entry| entry.file() && entry.name == "README.txt"));
+        let test_dir = format!("/mutation-{}", std::process::id());
+        remote.sftp.mkdir(Path::new(&test_dir), 0o700).unwrap();
+        let created = remote.mutate(&test_dir, Mutation::Create("新建.txt".into())).unwrap();
+        assert_eq!(created.0, "新建.txt");
+        assert!(remote.mutate(&test_dir, Mutation::Create("新建.txt".into())).is_err());
+        remote.sftp.mkdir(Path::new(&join(&test_dir, "旧目录")), 0o700).unwrap();
+        remote.mutate(&test_dir, Mutation::Rename { from: "旧目录".into(), to: "新目录".into() }).unwrap();
+        assert!(remote.mutate(&test_dir, Mutation::Rename { from: "新目录".into(), to: "新建.txt".into() }).is_err());
+        let mut nested = remote.exclusive(&join(&test_dir, "新目录/child.txt"), 0o600).unwrap();
+        use std::io::{Read, Write};
+        nested.write_all("内容".as_bytes()).unwrap();
+        nested.close().unwrap();
+        for name in ["新目录_copy", "新目录_copy_2"] {
+            assert_eq!(remote.mutate(&test_dir, Mutation::Copy("新目录".into())).unwrap().0, name);
+            let mut output = String::new();
+            let folder = join(&test_dir, name);
+            let child = join(&folder, "child.txt");
+            remote.sftp.open(Path::new(&child)).unwrap().read_to_string(&mut output).unwrap();
+            assert_eq!(output, "内容");
+            remote.sftp.unlink(Path::new(&child)).unwrap();
+            remote.sftp.rmdir(Path::new(&folder)).unwrap();
+            if name == "新目录_copy" { remote.sftp.mkdir(Path::new(&folder), 0o700).unwrap(); }
+        }
+        assert_eq!(remote.mutate(&test_dir, Mutation::Copy("新建.txt".into())).unwrap().0, "新建_copy.txt");
+        for name in ["新建.txt", "新建_copy.txt", "新目录/child.txt"] {
+            remote.sftp.unlink(Path::new(&join(&test_dir, name))).unwrap();
+        }
+        for name in ["新目录", "新目录_copy"] {
+            remote.sftp.rmdir(Path::new(&join(&test_dir, name))).unwrap();
+        }
+        remote.sftp.rmdir(Path::new(&test_dir)).unwrap();
         let known = path.join("known-hosts.json");
         let original = fs::read_to_string(&known).unwrap();
         assert!(original.contains("SHA256:"));

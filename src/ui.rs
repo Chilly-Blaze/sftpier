@@ -1,6 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::{config::{Profile, Profiles}, dialog, remote::{self, Command, Directory, Event, Worker}, win::*};
+use crate::{config::{Profile, Profiles}, dialog, remote::{self, Command, Directory, Event, Mutation, Worker}, win::*};
 use std::cell::RefCell;
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
@@ -23,6 +23,12 @@ const REFRESH: u16 = 112;
 const BACK: u16 = 113;
 const GO: u16 = 114;
 const POLL: usize = 2;
+const CREATE_FILE: u16 = 115;
+const RENAME: u16 = 116;
+const COPY: u16 = 117;
+const ACTIONS: &[(u16, &str, i32)] = &[
+    (CREATE_FILE, "＋ 新建文件", 113), (RENAME, "重命名", 85), (COPY, "原地复制", 98),
+];
 const REMOTE_BUTTONS: [(u16, &str, i32); 4] =
     [(GO, "转到", 62), (UP, "↑ 上级", 76), (REFRESH, "刷新", 70), (BACK, "返回连接", 106)];
 
@@ -39,6 +45,8 @@ struct App {
     path: HWND,
     remote_buttons: Vec<(HWND, i32)>,
     directory: Option<Directory>,
+    actions: Vec<(HWND, i32)>,
+    pulse: Option<(usize, std::time::Instant)>,
     session: Option<Worker>,
     session_name: String,
     busy: bool,
@@ -66,6 +74,11 @@ impl App {
             ShowWindow(control, SW_HIDE);
             (control, *width)
         }).collect();
+        let actions = ACTIONS.iter().map(|(id, title, width)| {
+            let control = button(hwnd, *id, title);
+            ShowWindow(control, SW_HIDE);
+            (control, *width)
+        }).collect();
         let mut app = Self {
             list,
             status,
@@ -76,6 +89,8 @@ impl App {
             path,
             remote_buttons,
             directory: None,
+            actions,
+            pulse: None,
             session: None,
             session_name: String::new(),
             busy: false,
@@ -95,7 +110,7 @@ impl App {
         set_font(self.status, normal);
         set_font(self.search, normal);
         set_font(self.path, normal);
-        for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons) { set_font(hwnd, normal); }
+        for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons).chain(&self.actions) { set_font(hwnd, normal); }
         DeleteObject(self.normal);
         DeleteObject(self.title);
         self.normal = normal;
@@ -117,7 +132,13 @@ impl App {
             right -= s(8);
         }
         MoveWindow(field, s(28), s(107), (right-s(28)).max(1), s(31), 1);
-        MoveWindow(self.list, s(28), s(151) + dy, w, (rect.bottom - s(202)).max(1), 1);
+        let top = if self.directory.is_some() { 196 } else { 151 };
+        let mut left = s(28);
+        for &(button, width) in &self.actions {
+            MoveWindow(button, left, s(150), s(width), s(34), 1);
+            left += s(width + 8);
+        }
+        MoveWindow(self.list, s(28), s(top) + dy, w, (rect.bottom - s(top+51)).max(1), 1);
         let widths = if self.directory.is_some() {
             let time = s(176);
             let size = s(96);
@@ -160,6 +181,15 @@ impl App {
         let enabled = self.profile_index().is_some() && !self.busy;
         EnableWindow(self.buttons[0].0, i32::from(!self.busy));
         for &(button, _) in &self.buttons[1..] { EnableWindow(button, i32::from(enabled)); }
+        let picked = self.chosen();
+        for (index, &(button, _)) in self.actions.iter().enumerate() {
+            let enabled = !self.busy && match index {
+                0 => true,
+                1 => picked.is_some(),
+                _ => picked.is_some_and(|entry| entry.file() || entry.dir()),
+            };
+            EnableWindow(button, i32::from(enabled));
+        }
         for (index, &(button, _)) in self.remote_buttons.iter().enumerate() {
             let root = self.directory.as_ref().is_some_and(|dir| dir.path == "/");
             EnableWindow(button, i32::from(index == 3 || (!self.busy && !(index == 1 && root))));
@@ -179,7 +209,7 @@ impl App {
         ShowWindow(self.search, profile_visibility);
         for &(button, _) in &self.buttons { ShowWindow(button, profile_visibility); }
         ShowWindow(self.path, remote_visibility);
-        for &(button, _) in &self.remote_buttons { ShowWindow(button, remote_visibility); }
+        for &(button, _) in self.remote_buttons.iter().chain(&self.actions) { ShowWindow(button, remote_visibility); }
         SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
         while SendMessageW(self.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
         let headings: &[&str] = if remote_view { &["名称", "大小", "类型", "修改时间"] } else { &["名称", "主机", "用户名"] };
@@ -218,6 +248,7 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Event::Failed("SSH 会话已结束。".into()),
         };
         self.busy = false;
+        self.pulse = None;
         match event {
             Event::Ready(dir) => {
                 self.directory = Some(dir);
@@ -227,6 +258,18 @@ impl App {
             Event::Browsed(dir) => {
                 self.directory = Some(dir);
                 self.render_directory();
+            }
+            Event::Changed { directory, name, action } => {
+                let highlight = directory.entries.iter().position(|entry| entry.name == name);
+                self.directory = Some(directory);
+                self.render_directory();
+                if let Some(index) = highlight {
+                    SendMessageW(self.list, LVM_ENSUREVISIBLE, index, 0);
+                    self.pulse = Some((index, std::time::Instant::now()));
+                    if !animations() { self.pulse = None; }
+                    invalidate(self.list);
+                }
+                label(self.status, &format!("{action} · {name}"));
             }
             Event::Failed(message) => {
                 if self.directory.is_none() { self.session = None; }
@@ -246,6 +289,51 @@ impl App {
         }
     }
 
+    unsafe fn chosen(&self) -> Option<&remote::Entry> {
+        let dir = self.directory.as_ref()?;
+        let indices = selected(self.list);
+        if indices.len() == 1 { dir.entries.get(indices[0]) } else { None }
+    }
+
+    unsafe fn mutate(&mut self, hwnd: HWND, id: u16) {
+        if self.busy { return; }
+        let Some(dir) = &self.directory else { return; };
+        let action = match id {
+            CREATE_FILE => dialog::name(hwnd, "新建文件", "").map(Mutation::Create),
+            RENAME => self.chosen().and_then(|entry| dialog::name(hwnd, "重命名", &entry.name)
+                .map(|to| Mutation::Rename { from: entry.name.clone(), to })),
+            COPY => self.chosen().filter(|entry| entry.file() || entry.dir())
+                .map(|entry| Mutation::Copy(entry.name.clone())),
+            _ => return,
+        };
+        if let Some(action) = action && let Some(session) = &self.session
+            && session.commands.send(Command::Mutate { directory: dir.path.clone(), action }).is_ok() {
+            self.busy = true;
+            self.selection_changed();
+            label(self.status, "正在执行远程操作…");
+        }
+    }
+
+    unsafe fn context_menu(&self, hwnd: HWND, lp: LPARAM) {
+        if self.directory.is_none() { return; }
+        let mut x = (lp as u16 as i16) as i32;
+        let mut y = ((lp >> 16) as u16 as i16) as i32;
+        if x == -1 && y == -1 {
+            let mut bounds = RECT::default();
+            GetWindowRect(self.list, &mut bounds);
+            x = bounds.left + scale(hwnd, 24);
+            y = bounds.top + scale(hwnd, 32);
+        }
+        let menu = CreatePopupMenu();
+        for (index, &(id, title, _)) in ACTIONS.iter().enumerate() {
+            let enabled = IsWindowEnabled(self.actions[index].0) != 0;
+            AppendMenuW(menu, MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED }, id as usize, wide(title).as_ptr());
+        }
+        let choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, hwnd, std::ptr::null());
+        DestroyMenu(menu);
+        if choice != 0 { PostMessageW(hwnd, WM_COMMAND, choice as usize, 0); }
+    }
+
     unsafe fn command(&mut self, hwnd: HWND, id: u16) {
         if let Some(dir) = &self.directory {
             match id {
@@ -257,6 +345,7 @@ impl App {
                     self.switch(hwnd, false);
                     self.populate();
                 }
+                CREATE_FILE | RENAME | COPY => self.mutate(hwnd, id),
                 UP => self.browse(remote::parent(&dir.path).to_owned()),
                 REFRESH => self.browse(dir.path.clone()),
                 GO => {
@@ -353,7 +442,15 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 if id != SEARCH || (wp >> 16) as u32 == EN_CHANGE { app.command(hwnd, id); }
                 return 0;
             }
-            WM_TIMER if wp == POLL => { app.poll(hwnd); return 0; }
+            WM_TIMER if wp == POLL => {
+                app.poll(hwnd);
+                if let Some((_, time)) = app.pulse {
+                    if time.elapsed().as_millis() >= 200 { app.pulse = None; }
+                    invalidate(app.list);
+                }
+                return 0;
+            }
+            WM_CONTEXTMENU if wp as HWND == app.list => { app.context_menu(hwnd, lp); return 0; }
             WM_DRAWITEM => {
                 let item = &*(lp as *const DRAWITEMSTRUCT);
                 if item.CtlType == ODT_BUTTON { draw_button(item, item.CtlID == ADD as u32 || item.CtlID == CONNECT as u32); return 1; }
@@ -365,7 +462,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         NM_DBLCLK => { app.command(hwnd, CONNECT); return 0; }
                         LVN_ITEMCHANGED => { app.selection_changed(); return 0; }
                         LVN_KEYDOWN => {
-                            if (*(lp as *const NMLVKEYDOWN)).wVKey == VK_F2 { app.command(hwnd, EDIT); return 0; }
+                            if (*(lp as *const NMLVKEYDOWN)).wVKey == VK_F2 {
+                                let command = if app.directory.is_some() { RENAME } else { EDIT };
+                                PostMessageW(hwnd, WM_COMMAND, command as usize, 0);
+                                return 0;
+                            }
                         }
                         NM_CUSTOMDRAW => {
                             let draw = &mut *(lp as *mut NMLVCUSTOMDRAW);
@@ -373,7 +474,9 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                                 CDDS_PREPAINT => return CDRF_NOTIFYITEMDRAW as isize,
                                 CDDS_ITEMPREPAINT => {
                                     draw.clrText = INK;
-                                    draw.clrTextBk = if draw.nmcd.dwItemSpec % 2 == 0 { PANEL } else { CANVAS };
+                                    let background = if draw.nmcd.dwItemSpec % 2 == 0 { PANEL } else { CANVAS };
+                                    draw.clrTextBk = app.pulse.filter(|(index, _)| *index == draw.nmcd.dwItemSpec)
+                                        .map_or(background, |(_, start)| blend(background, BLUSH, 1.0-(start.elapsed().as_secs_f32()/0.2).min(1.0)));
                                     return CDRF_NEWFONT as isize;
                                 }
                                 _ => {}

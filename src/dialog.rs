@@ -47,6 +47,17 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
     result.into_inner()
 }
 
+pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
+    let result = std::cell::RefCell::new(None);
+    form(owner, title, vec![("名称", value.to_owned(), false)], &|controls| {
+        let name = text(controls[0]);
+        crate::remote::require_leaf(&name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        result.replace(Some(name));
+        Ok(())
+    });
+    result.into_inner()
+}
+
 pub unsafe fn form(owner: HWND, title: &str, fields: Vec<(&str, String, bool)>,
     validate: &dyn Fn(&[HWND]) -> io::Result<()>) -> bool {
     let mut form = Form { fields, edits: Vec::new(), validate, accepted: false, font: null_mut(),
