@@ -321,12 +321,24 @@ pub unsafe fn invalidate(hwnd: HWND) {
 
 pub unsafe fn register(name: &str, proc: WNDPROC) -> std::io::Result<()> {
     let name = wide(name);
+    // Resource 1 is the application icon group in assets/sftpier.rc.
+    let app_icon = |width, height| {
+        LoadImageW(
+            instance(),
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            GetSystemMetrics(width),
+            GetSystemMetrics(height),
+            LR_SHARED,
+        )
+    };
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: proc,
         hInstance: instance(),
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-        hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+        hIcon: app_icon(SM_CXICON, SM_CYICON),
+        hIconSm: app_icon(SM_CXSMICON, SM_CYSMICON),
         lpszClassName: name.as_ptr(),
         ..Default::default()
     };

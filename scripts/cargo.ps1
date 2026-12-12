@@ -7,6 +7,13 @@ $env:TEMP = Join-Path $root '.work\tmp'
 $env:TMP = $env:TEMP
 [void][IO.Directory]::CreateDirectory($env:TEMP)
 
+if (!$env:RC -and !(Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+    $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    $env:RC = Get-Item "$sdk\*\x64\rc.exe" -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+
 # Let LINK discard unreferenced data from libssh2 and zlib in release builds.
 if ($args -contains '--release') {
     $env:CFLAGS_x86_64_pc_windows_msvc = "/Gw /Zc:inline $env:CFLAGS_x86_64_pc_windows_msvc".Trim()
