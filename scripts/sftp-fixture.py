@@ -1,5 +1,6 @@
 """Project-local, synthetic loopback SFTP fixture for the Windows acceptance tests."""
 import argparse
+import base64
 import errno
 import os
 from pathlib import Path
@@ -11,6 +12,38 @@ import paramiko
 
 
 class Login(paramiko.ServerInterface):
+    def __init__(self, monitor):
+        self.monitor = monitor
+        self.samples = 0
+
+    def check_channel_exec_request(self, channel, command):
+        if not self.monitor:
+            return False
+        if command.startswith(b"printf 'sftpier-monitor-v1\\n'"):
+            self.samples += 1
+            n = self.samples
+            output = (f"cpu {1000 + 25*n} 0 800 {2000 + 75*n} 0 0 0 0\n"
+                      "mem 32768000 22020096\ndisk 524288000 178257920\nup 442800\n")
+        elif command.startswith(b"powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand "):
+            try:
+                script = base64.b64decode(command.split()[-1], validate=True).decode("utf-16le")
+            except ValueError:
+                return False
+            if "'sftpier-monitor-v1'" not in script:
+                return False
+            output = "cpu 42\r\nmem 16777216 10485760\r\ndisk 512110190592 218862485504\r\nup 19200\r\n"
+        else:
+            return False
+
+        def reply():
+            channel.sendall("sftpier-monitor-v1\n" + output)
+            channel.send_exit_status(0)
+            channel.shutdown_write()
+            channel.close()
+
+        threading.Thread(target=reply, daemon=True).start()
+        return True
+
     def get_allowed_auths(self, username):
         return "password"
 
@@ -95,7 +128,7 @@ for name in ("list_folder", "stat", "lstat", "open", "mkdir", "rmdir", "remove",
     setattr(Files, name, sftp_status(getattr(Files, name)))
 
 
-def serve(sock, key, root):
+def serve(sock, key, root, monitor):
     # Paramiko only implements server-side group exchange when a moduli file exists.
     with paramiko.Transport(sock, disabled_algorithms={"kex": [
         "diffie-hellman-group-exchange-sha256", "diffie-hellman-group-exchange-sha1",
@@ -103,7 +136,7 @@ def serve(sock, key, root):
         transport.add_server_key(key)
         transport.set_subsystem_handler("sftp", paramiko.SFTPServer, Files, root)
         try:
-            transport.start_server(server=Login())
+            transport.start_server(server=Login(monitor))
             while transport.is_active():
                 time.sleep(0.2)
         except (EOFError, OSError, paramiko.SSHException):
@@ -113,6 +146,7 @@ def serve(sock, key, root):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base", type=Path)
+    parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
     options = parser.parse_args()
     root = (options.base / "remote").resolve()
     (root / "项目").mkdir(parents=True, exist_ok=True)
@@ -130,7 +164,7 @@ def main():
         (options.base / "port").write_text(str(listener.getsockname()[1]), encoding="ascii")
         while True:
             sock, _ = listener.accept()
-            threading.Thread(target=serve, args=(sock, key, root), daemon=True).start()
+            threading.Thread(target=serve, args=(sock, key, root, options.monitor), daemon=True).start()
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 - 在远程列表空白处右键可新建文件或选取文件上传。右键项目可打开、重命名、原地复制、下载和删除。删除需要确认，删除目录时会递归删除其中的内容。副本使用 `_copy` 和数字后缀。
 - 从资源管理器拖入文件或文件夹可上传到当前目录或指针所在的目录。选中的远程文件和文件夹可以一起拖到资源管理器的目标目录，由 Windows 执行复制和处理同名冲突。拖放暂存使用应用数据目录，普通“下载所选”可从菜单打开目录选择器。下载保留目录层级、时间戳和文件只读属性。
 - 用右键菜单或双击打开普通文本、文档或图像文件。保存产生内容变化时回传，关闭后清理本地工作副本。回传使用服务器的 `posix-rename@openssh.com` 扩展原子替换文件。回传失败时，可从右键菜单选择“保留编辑副本”。部分复用进程的编辑器需要在关闭文件后使用右键菜单里的“结束编辑”。
+- 远程页底部每 5 秒刷新 CPU、内存、磁盘占用和开机时长。Linux 读取 `/proc` 和根分区，Windows 使用 PowerShell/CIM 查询主机与系统盘。请选择连接档案对应的主机系统。采样通过独立的 SSH 连接执行只读查询，服务器限制远程命令时，文件操作照常可用。
 
 ## 验收与回滚
 
@@ -35,5 +36,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 test --locked -- --include-ignored
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT
 ```
+
+启动测试服务时追加 `--monitor` 可生成两种平台的监控样例。在轻栈里将远程路径设为 `/`，切换主机系统可查看不同回包。
 
 截图和可见控件坐标位于 `.verify`。阶段标签 `stage-1` 到 `stage-7` 可重现各里程碑。需要回滚单个阶段时，可在当前分支用 `git revert <commit>` 保留历史。

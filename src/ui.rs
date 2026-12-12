@@ -3,6 +3,7 @@
 use crate::{
     config::{Platform, Profile, Profiles},
     dialog,
+    monitor::{Monitor, Usage},
     remote::{self, Command, Directory, Event, Mutation, Worker},
     win::*,
 };
@@ -42,6 +43,9 @@ const OPEN: u16 = 121;
 const END_EDIT: u16 = 122;
 const REMOVE: u16 = 123;
 const OPEN_FOLDER: u16 = 124;
+const MONITOR: u16 = 130;
+const MONITOR_HEIGHT: i32 = 86;
+const SS_OWNERDRAW: u32 = 0x000D;
 const DRAG_OUT: u32 = WM_APP + 4;
 const REMOTE_BUTTONS: [(u16, &str, i32); 4] = [
     (GO, "转到", 62),
@@ -67,6 +71,8 @@ struct App {
     path: HWND,
     remote_buttons: Vec<(HWND, i32)>,
     directory: Option<Directory>,
+    monitor: Option<Monitor>,
+    metrics: HWND,
     pulse: Option<(usize, std::time::Instant)>,
     session: Option<Worker>,
     session_name: String,
@@ -100,6 +106,7 @@ impl App {
         column(list, 2, "用户名", scale(hwnd, 140));
         ShowWindow(list, SW_SHOW);
         let status = child(hwnd, "STATIC", "就绪", WS_VISIBLE | 0x0200, 0, STATUS);
+        let metrics = child(hwnd, "STATIC", "", SS_OWNERDRAW, 0, MONITOR);
         let search = child(
             hwnd,
             "EDIT",
@@ -153,6 +160,8 @@ impl App {
             path,
             remote_buttons,
             directory: None,
+            monitor: None,
+            metrics,
             pulse: None,
             session: None,
             session_name: String::new(),
@@ -188,6 +197,7 @@ impl App {
         set_font(self.status, normal);
         set_font(self.search, normal);
         set_font(self.path, normal);
+        set_font(self.metrics, normal);
         for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons) {
             set_font(hwnd, normal);
         }
@@ -221,7 +231,8 @@ impl App {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
             );
         };
-        let (field, buttons) = if self.directory.is_some() {
+        let remote = self.directory.is_some();
+        let (field, buttons) = if remote {
             (self.path, &self.remote_buttons)
         } else {
             (self.search, &self.buttons)
@@ -233,9 +244,10 @@ impl App {
         }
         move_control(field, s(28), s(107), (right - s(28)).max(1), s(31));
         let top = 151;
-        let list_height = (rect.bottom - s(top + 51) - dy).max(1);
+        let footer = 51 + if remote { MONITOR_HEIGHT + 5 } else { 0 };
+        let list_height = (rect.bottom - s(top + footer) - dy).max(1);
         move_control(self.list, s(28), s(top) + dy, w, list_height);
-        let widths = if self.directory.is_some() {
+        let widths = if remote {
             let time = s(176);
             let size = s(96);
             let kind = s(83);
@@ -267,6 +279,9 @@ impl App {
             (w - reserved).max(1),
             s(29),
         );
+        if remote {
+            move_control(self.metrics, s(28), rect.bottom - s(134), w, s(79));
+        }
         RedrawWindow(
             hwnd,
             std::ptr::null(),
@@ -389,6 +404,10 @@ impl App {
             ShowWindow(button, profile_visibility);
         }
         ShowWindow(self.path, remote_visibility);
+        ShowWindow(self.metrics, remote_visibility);
+        if !remote_view {
+            self.monitor = None;
+        }
         for &(button, _) in &self.remote_buttons {
             ShowWindow(button, remote_visibility);
         }
@@ -409,6 +428,43 @@ impl App {
             SetTimer(hwnd, TIMER, 15, None);
         }
         SetFocus(self.list);
+    }
+
+    unsafe fn render_metrics(&self, update: Option<Option<crate::monitor::Sample>>) {
+        let Some(dir) = &self.directory else { return };
+        let (platform, disk) = match dir.platform {
+            Platform::Linux => ("Linux", "根分区"),
+            Platform::Windows => ("Windows", "系统盘"),
+        };
+        let state = match &update {
+            None => "正在采集…",
+            Some(None) => "监控数据不可用 · 将自动重试",
+            Some(Some(_)) => "每 5 秒采样",
+        };
+        let sample = update.flatten().unwrap_or_default();
+        let cpu = sample
+            .cpu
+            .map_or_else(|| "—".into(), |cpu| format!("{cpu}%"));
+        let (memory, memory_usage) = usage("内存", sample.memory);
+        let (disk, disk_usage) = usage(disk, sample.disk);
+        let uptime = sample.uptime.map_or_else(
+            || "—".into(),
+            |seconds| {
+                let hours = seconds / 3600;
+                if hours >= 24 {
+                    format!("{}天 {}小时", hours / 24, hours % 24)
+                } else {
+                    format!("{hours}小时 {}分", seconds / 60 % 60)
+                }
+            },
+        );
+        let summary = format!(
+            "主机监控 · {platform}  |  {state}\nCPU\n{cpu}\n{memory}\n{memory_usage}\n{disk}\n{disk_usage}\n运行时间\n{uptime}"
+        );
+        if text(self.metrics) != summary {
+            label(self.metrics, &summary);
+            invalidate(self.metrics);
+        }
     }
 
     unsafe fn render_directory(&self) {
@@ -453,6 +509,13 @@ impl App {
     }
 
     unsafe fn poll(&mut self, hwnd: HWND) {
+        if let Some(update) = self
+            .monitor
+            .as_ref()
+            .and_then(|m| m.updates.try_iter().last())
+        {
+            self.render_metrics(Some(update));
+        }
         let Some(worker) = &self.session else {
             return;
         };
@@ -529,8 +592,10 @@ impl App {
         self.pulse = None;
         self.stop = None;
         match event {
-            Event::Ready(dir) => {
+            Event::Ready(dir, monitor) => {
                 self.directory = Some(dir);
+                self.monitor = Some(monitor);
+                self.render_metrics(None);
                 self.switch(hwnd, true);
                 self.render_directory();
                 if self.fixture_edit {
@@ -1295,6 +1360,112 @@ fn bytes(size: u64) -> String {
     }
 }
 
+fn usage(name: &str, value: Option<Usage>) -> (String, String) {
+    let Some(Usage { used, total }) = value else {
+        return (name.into(), "—".into());
+    };
+    let percent = (used as f64 * 100.0 / total as f64).round() as u64;
+    let (divisor, unit) = if total >= 1 << 40 {
+        ((1u64 << 40) as f64, "TiB")
+    } else if total >= 1 << 30 {
+        ((1u64 << 30) as f64, "GiB")
+    } else {
+        ((1u64 << 20) as f64, "MiB")
+    };
+    (
+        format!("{name} {percent}%"),
+        format!(
+            "{:.1} / {:.1} {unit}",
+            used as f64 / divisor,
+            total as f64 / divisor
+        ),
+    )
+}
+
+unsafe fn draw_metrics(item: &DRAWITEMSTRUCT) {
+    let width = item.rcItem.right - item.rcItem.left;
+    let height = item.rcItem.bottom - item.rcItem.top;
+    let dc = CreateCompatibleDC(item.hDC);
+    if dc.is_null() {
+        return;
+    }
+    let bitmap = CreateCompatibleBitmap(item.hDC, width, height);
+    if bitmap.is_null() {
+        DeleteDC(dc);
+        return;
+    }
+    let previous = SelectObject(dc, bitmap);
+    let bounds = RECT {
+        right: width,
+        bottom: height,
+        ..Default::default()
+    };
+    fill(dc, &bounds, PANEL);
+    let border = CreateSolidBrush(BORDER);
+    FrameRect(dc, &bounds, border);
+    DeleteObject(border);
+    let s = |n| scale(item.hwndItem, n);
+    let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+    let summary = text(item.hwndItem);
+    let mut lines = summary.lines();
+    let draw = |text, x, y, width, color| {
+        paint_text(
+            dc,
+            &mut RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + s(22),
+            },
+            text,
+            font,
+            color,
+            DT_SINGLELINE | DT_VCENTER,
+        );
+    };
+    let inner = bounds.right - bounds.left - s(24);
+    let mut x = bounds.left + s(12);
+    draw(
+        lines.next().unwrap_or_default(),
+        x,
+        bounds.top + s(6),
+        inner,
+        MUTED,
+    );
+    for share in [14, 30, 32, 24] {
+        let width = inner * share / 100;
+        draw(
+            lines.next().unwrap_or_default(),
+            x,
+            bounds.top + s(32),
+            width - s(8),
+            MUTED,
+        );
+        draw(
+            lines.next().unwrap_or_default(),
+            x,
+            bounds.top + s(52),
+            width - s(8),
+            INK,
+        );
+        x += width;
+    }
+    BitBlt(
+        item.hDC,
+        item.rcItem.left,
+        item.rcItem.top,
+        width,
+        height,
+        dc,
+        0,
+        0,
+        SRCCOPY,
+    );
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+}
+
 impl Drop for App {
     fn drop(&mut self) {
         unsafe {
@@ -1316,7 +1487,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         SetTimer(hwnd, TIMER, 15, None);
         SetTimer(hwnd, POLL, 45, None);
         if let Some(port) = verify_port() {
-            let profile = Profile::new(
+            let mut profile = Profile::new(
                 "本地验收服务器".into(),
                 "127.0.0.1".into(),
                 port,
@@ -1326,6 +1497,9 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 None,
             )
             .unwrap();
+            if std::env::args().nth(3).as_deref() == Some("monitor-windows") {
+                profile.platform = Platform::Windows;
+            }
             let cell = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>);
             cell.borrow_mut().start_connection(profile);
         }
@@ -1336,6 +1510,10 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         let item = &*(lp as *const DRAWITEMSTRUCT);
         if item.CtlType == ODT_BUTTON {
             draw_button(item, matches!(item.CtlID as u16, ADD | CONNECT));
+            return 1;
+        }
+        if item.CtlID == u32::from(MONITOR) {
+            draw_metrics(item);
             return 1;
         }
     }

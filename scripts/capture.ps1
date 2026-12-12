@@ -1,10 +1,11 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','transfers','edit')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','transfers','edit','monitor-linux','monitor-windows','monitor-unavailable')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
-    [switch]$VerifyEdit
+    [switch]$VerifyEdit,
+    [int]$Height = 660
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -89,7 +90,7 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @()
-if ($View -in 'remote','remote-new','transfers','edit') {
+if ($View -in 'remote','remote-new','transfers','edit' -or $View.StartsWith('monitor-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
 }
@@ -101,7 +102,7 @@ $process = if ($appArguments.Count) {
 try {
     $main = Get-WindowHandle $process.Id 'SftPier.Main'
     [void][Capture]::ShowWindowAsync($main, 5)
-    [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $Width, 660, 0x40)
+    [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $Width, $Height, 0x40)
     [void][Capture]::SetForegroundWindow($main)
     $handle = $main
     if ($View -eq 'resized') {
@@ -120,6 +121,20 @@ try {
         }
     }
     Start-Sleep -Milliseconds 780
+    if ($View.StartsWith('monitor-')) {
+        $expected = switch ($View) {
+            'monitor-linux' { '25%' }
+            'monitor-windows' { '42%' }
+            'monitor-unavailable' { '监控数据不可用' }
+        }
+        for ($attempt=0; $attempt -lt 100 -and ![Capture]::Tree($main).Contains($expected); $attempt++) {
+            Start-Sleep -Milliseconds 100
+        }
+        $snapshot = [Capture]::Tree($main)
+        if (!$snapshot.Contains($expected) -or !$snapshot.Contains('已连接')) {
+            throw "Missing expected monitor or SFTP status: $snapshot"
+        }
+    }
     if ($View -eq 'edit') {
         $expected = 'SftPier-verify-edit [SftPier-'
         for ($attempt=0; $attempt -lt 50; $attempt++) {
@@ -138,6 +153,9 @@ try {
     }
     if ($View -ne 'resized') {
         [void][Capture]::RedrawWindow($handle, [IntPtr]::Zero, [IntPtr]::Zero, 0x581)
+    }
+    if ($View.StartsWith('monitor-') -or $View -eq 'transfers') {
+        Start-Sleep -Milliseconds 350
     }
     [void][Capture]::DwmFlush()
     $frame = [Capture+Rect]::new()

@@ -94,21 +94,7 @@ pub struct Remote {
 
 impl Remote {
     pub(crate) fn connect(profile: &Profile, base: &Path) -> Result<Self> {
-        let stream = dial(profile)?;
-        let mut session = Session::new()?;
-        session.set_tcp_stream(stream);
-        session.set_timeout(12_000);
-        session
-            .handshake()
-            .map_err(|e| failure(format!("SSH 握手失败：{e}")))?;
-        verify_host(&session, profile, base)?;
-        let password = profile
-            .password()
-            .map_err(|e| failure(format!("无法解密保存的密码：{e}")))?;
-        session
-            .userauth_password(&profile.user, &password)
-            .map_err(|e| failure(format!("SSH 认证失败，请编辑连接后重试。{e}")))?;
-        drop(password);
+        let session = authenticated_session(profile, base, 12_000, true)?;
         let sftp = session
             .sftp()
             .map_err(|e| failure(format!("无法启动 SFTP：{e}")))?;
@@ -358,6 +344,29 @@ impl Remote {
     }
 }
 
+pub(crate) fn authenticated_session(
+    profile: &Profile,
+    base: &Path,
+    timeout_ms: u32,
+    remember_host: bool,
+) -> Result<Session> {
+    let stream = dial(profile)?;
+    let mut session = Session::new()?;
+    session.set_tcp_stream(stream);
+    session.set_timeout(timeout_ms);
+    session
+        .handshake()
+        .map_err(|e| failure(format!("SSH 握手失败：{e}")))?;
+    verify_host(&session, profile, base, remember_host)?;
+    let password = profile
+        .password()
+        .map_err(|e| failure(format!("无法解密保存的密码：{e}")))?;
+    session
+        .userauth_password(&profile.user, &password)
+        .map_err(|e| failure(format!("SSH 认证失败，请编辑连接后重试。{e}")))?;
+    Ok(session)
+}
+
 fn dial(profile: &Profile) -> Result<TcpStream> {
     let (tx, rx) = mpsc::sync_channel(1);
     let host = profile
@@ -394,7 +403,7 @@ fn dial(profile: &Profile) -> Result<TcpStream> {
     ))
 }
 
-fn verify_host(session: &Session, profile: &Profile, base: &Path) -> Result<()> {
+fn verify_host(session: &Session, profile: &Profile, base: &Path, remember: bool) -> Result<()> {
     let hash = session
         .host_key_hash(HashType::Sha256)
         .ok_or_else(|| failure("服务器未提供可校验的主机密钥。"))?;
@@ -415,11 +424,12 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path) -> Result<()> 
             "服务器主机密钥已变更。连接已中止。\n{endpoint}\n已保存 {expected}\n当前 {fingerprint}"
         ))),
         Some(_) => Ok(()),
-        None => {
+        None if remember => {
             hosts.insert(endpoint, fingerprint);
             atomic_json(&path, &hosts)?;
             Ok(())
         }
+        None => Err(failure("监控连接需要已保存的主机密钥。")),
     }
 }
 
@@ -474,7 +484,7 @@ pub enum Command {
 }
 
 pub enum Event {
-    Ready(Directory),
+    Ready(Directory, crate::monitor::Monitor),
     Browsed(Directory),
     Changed {
         directory: Directory,
@@ -521,7 +531,8 @@ impl Worker {
                     return;
                 }
             };
-            if outbox.send(Event::Ready(directory)).is_err() {
+            let monitor = crate::monitor::Monitor::start(profile, base.clone(), directory.platform);
+            if outbox.send(Event::Ready(directory, monitor)).is_err() {
                 return;
             }
             let mut editing: Option<Editing> = None;
