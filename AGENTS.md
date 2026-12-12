@@ -4,7 +4,7 @@
 
 - **严格工作目录约束**：本机已安装 Rust，所有构建缓存、依赖缓存与临时测试产物必须限制在当前工作目录内（例如通过 `.cargo/config.toml` 配置 `target-dir` 或局部环境变量），**严禁修改系统全局 `PATH`、全局注册表或在工作目录外写入项目文件**。
 - **单文件轻量化原则**：坚持使用轻量 Win32 / DWM 原生骨架 + Common Controls v6，严禁引入重型 GUI 框架或 WebView，持续关注最终 `.exe` 体积控制。
-- **Git 分阶段可追溯**：每完成一个功能里程碑并验证通过后，立即执行 `git status` 检查干净度并提交清晰的阶段性 Commit，确保任意阶段可追溯、可回滚。临时验证截图目录（如 `.verify/`）须加入 `.gitignore`。
+- **Git 提交与回滚**：每完成一个功能里程碑并验证通过后，立即执行 `git status` 检查干净度并提交。标题采用 `type(scope): description`，用具体改动描述功能或修复，例如 `fix(sftp): handle recursive directory deletion`。使用提交哈希追踪和回滚，停止创建阶段标签。临时验证截图目录（如 `.verify/`）须加入 `.gitignore`。
 
 ## 2. UI 变更强制“编译 -> 截图 -> 看图复查”闭环
 

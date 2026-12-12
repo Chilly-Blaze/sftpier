@@ -48,4 +48,4 @@ pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort
 
 测试服务可追加 `--tar ok` 或 `--tar fail` 模拟流式传输成功或中途失败，运行测试前将 `$env:SFTPIER_FIXTURE_TAR` 分别设为 `ok` 或 `fail`。默认关闭 tar 模拟，对应 `off`。
 
-截图和可见控件坐标位于 `.verify`。阶段标签 `stage-1` 到 `stage-16` 可重现各里程碑。需要回滚单个阶段时，可在当前分支用 `git revert <commit>` 保留历史。
+截图和可见控件坐标位于 `.verify`。使用 `git log --oneline` 查看每次变更的提交哈希和说明。需要回滚单笔变更时，可在当前分支用 `git revert <commit>` 保留历史。
