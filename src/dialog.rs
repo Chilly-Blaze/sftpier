@@ -1,6 +1,10 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::{config::Profile, win::*};
+use crate::{
+    config::{Platform, Profile},
+    remote,
+    win::*,
+};
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -15,12 +19,16 @@ use zeroize::Zeroizing;
 
 const ACCEPT: usize = 1;
 const CANCEL: usize = 2;
+const PLATFORM: usize = 3;
 const CLASS: &str = "SftPier.Form";
+
+type Validate<'a> = dyn Fn(&[HWND], Option<Platform>) -> io::Result<()> + 'a;
 
 struct Form<'a> {
     fields: Vec<(&'a str, String, bool)>,
     edits: Vec<HWND>,
-    validate: &'a dyn Fn(&[HWND]) -> io::Result<()>,
+    validate: &'a Validate<'a>,
+    platform: Option<Platform>,
     accepted: bool,
     font: HFONT,
     brush: HBRUSH,
@@ -31,6 +39,8 @@ pub unsafe fn register_form() -> io::Result<()> {
 }
 
 pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile> {
+    let platform = previous.map_or(Platform::Linux, |p| p.platform);
+    let (user, path) = platform.defaults();
     let value = |f: fn(&Profile) -> &str| previous.map(f).unwrap_or_default().to_string();
     let fields = vec![
         ("名称", value(|p| &p.name), false),
@@ -40,12 +50,8 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
             previous.map(|p| p.port).unwrap_or(22).to_string(),
             false,
         ),
-        ("用户名", value(|p| &p.user), false),
-        (
-            "远程路径",
-            previous.map(|p| p.path.as_str()).unwrap_or(".").into(),
-            false,
-        ),
+        ("用户名", previous.map_or(user, |p| &p.user).into(), false),
+        ("远程路径", previous.map_or(path, |p| &p.path).into(), false),
         (
             if previous.is_some() {
                 "密码（留空保留）"
@@ -65,22 +71,33 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
             "新建连接"
         },
         fields,
-        &|controls| {
+        Some(platform),
+        &|controls, platform| {
             let port = text(controls[2]).trim().parse().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "端口必须介于 1 和 65535 之间。",
                 )
             })?;
-            let p = Profile::new(
+            let platform = platform.unwrap();
+            let path = text(controls[4]);
+            let path = if path.is_empty() {
+                platform.defaults().1.into()
+            } else if platform == Platform::Windows {
+                remote::windows_path(&path)
+            } else {
+                path
+            };
+            let mut p = Profile::new(
                 text(controls[0]).trim().into(),
                 text(controls[1]).trim().into(),
                 port,
                 text(controls[3]).trim().into(),
-                text(controls[4]),
+                path,
                 Zeroizing::new(text(controls[5])),
                 previous,
             )?;
+            p.platform = platform;
             result.replace(Some(p));
             Ok(())
         },
@@ -94,7 +111,8 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
         owner,
         title,
         vec![("名称", value.to_owned(), false)],
-        &|controls| {
+        None,
+        &|controls, _| {
             let name = text(controls[0]);
             crate::remote::require_leaf(&name)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -105,23 +123,25 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
     result.into_inner()
 }
 
-pub unsafe fn form(
+unsafe fn form(
     owner: HWND,
     title: &str,
     fields: Vec<(&str, String, bool)>,
-    validate: &dyn Fn(&[HWND]) -> io::Result<()>,
+    platform: Option<Platform>,
+    validate: &Validate<'_>,
 ) -> bool {
     let mut form = Form {
         fields,
         edits: Vec::new(),
         validate,
+        platform,
         accepted: false,
         font: null_mut(),
         brush: CreateSolidBrush(CANVAS),
     };
     let s = |n| scale(owner, n);
     let width = s(510);
-    let height = s(112 + 42 * form.fields.len() as i32);
+    let height = s(112 + 42 * (form.fields.len() as i32 + i32::from(platform.is_some())));
     let mut owner_rect = RECT::default();
     GetWindowRect(owner, &mut owner_rect);
     let hwnd = CreateWindowExW(
@@ -204,8 +224,33 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 configure(hwnd);
                 form.font = font(hwnd, 16, FW_NORMAL as i32);
                 let s = |n| scale(hwnd, n);
+                let mut y = 18;
+                if let Some(platform) = form.platform {
+                    let caption = child(hwnd, "STATIC", "主机系统", WS_VISIBLE | 0x0200, 0, 0);
+                    set_font(caption, form.font);
+                    MoveWindow(caption, s(18), s(y), s(138), s(30), 0);
+                    let combo = child(
+                        hwnd,
+                        "COMBOBOX",
+                        "",
+                        WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32,
+                        0,
+                        PLATFORM as u16,
+                    );
+                    set_font(combo, form.font);
+                    MoveWindow(combo, s(164), s(y), s(306), s(110), 0);
+                    for name in ["Linux", "Windows"] {
+                        SendMessageW(combo, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+                    }
+                    SendMessageW(
+                        combo,
+                        CB_SETCURSEL,
+                        usize::from(platform == Platform::Windows),
+                        0,
+                    );
+                    y += 42;
+                }
                 for (i, (title, value, password)) in form.fields.iter().enumerate() {
-                    let y = 18 + i as i32 * 42;
                     let name = child(hwnd, "STATIC", title, WS_VISIBLE | 0x0200, 0, 0);
                     set_font(name, form.font);
                     MoveWindow(name, s(18), s(y), s(138), s(30), 0);
@@ -225,8 +270,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     set_font(edit, form.font);
                     MoveWindow(edit, s(164), s(y), s(306), s(30), 0);
                     form.edits.push(edit);
+                    y += 42;
                 }
-                let y = s(24 + form.edits.len() as i32 * 42);
+                let y = s(y + 6);
                 for (id, x, title, style) in [
                     (ACCEPT, 274, "保存", BS_DEFPUSHBUTTON),
                     (CANCEL, 378, "取消", BS_PUSHBUTTON),
@@ -244,8 +290,27 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 return 0;
             }
+            WM_COMMAND if wp & 0xffff == PLATFORM && wp >> 16 == CBN_SELCHANGE as usize => {
+                let form = &mut *data;
+                let platform = if SendMessageW(lp as HWND, CB_GETCURSEL, 0, 0) == 1 {
+                    Platform::Windows
+                } else {
+                    Platform::Linux
+                };
+                if let Some(previous) = form.platform.replace(platform) {
+                    let (old_user, old_path) = previous.defaults();
+                    let (user, path) = platform.defaults();
+                    if text(form.edits[3]) == old_user {
+                        label(form.edits[3], user);
+                    }
+                    if text(form.edits[4]) == old_path {
+                        label(form.edits[4], path);
+                    }
+                }
+                return 0;
+            }
             WM_COMMAND if wp & 0xffff == ACCEPT => {
-                match ((*data).validate)(&(*data).edits) {
+                match ((*data).validate)(&(*data).edits, (*data).platform) {
                     Ok(()) => {
                         (*data).accepted = true;
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);

@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','new','remote','remote-new','transfers','edit')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','transfers','edit')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit
@@ -39,6 +39,8 @@ public static class Capture {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int count);
     [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
     public static IntPtr Find(uint pid, string cls) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, state) => {
@@ -87,7 +89,7 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @()
-if ($View -in 'remote','remote-new','transfers','edit','edit') {
+if ($View -in 'remote','remote-new','transfers','edit') {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
 }
@@ -102,9 +104,20 @@ try {
     [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $Width, 660, 0x40)
     [void][Capture]::SetForegroundWindow($main)
     $handle = $main
-    if ($View -eq 'new') {
+    if ($View -eq 'resized') {
+        for ($targetWidth = 880; $targetWidth -ge 660; $targetWidth -= 11) {
+            [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $targetWidth, 495, 0x54)
+            Start-Sleep -Milliseconds 20
+        }
+    }
+    if ($View -in 'new','new-windows') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]103, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+        if ($View -eq 'new-windows') {
+            $system = [Capture]::GetDlgItem($handle, 3)
+            [void][Capture]::SendMessage($system, 0x14e, [UIntPtr]1, [IntPtr]::Zero)
+            [void][Capture]::SendMessage($handle, 0x111, [UIntPtr]0x10003, $system)
+        }
     }
     Start-Sleep -Milliseconds 780
     if ($View -eq 'edit') {
@@ -123,7 +136,9 @@ try {
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
         Start-Sleep -Milliseconds 550
     }
-    [void][Capture]::RedrawWindow($handle, [IntPtr]::Zero, [IntPtr]::Zero, 0x581)
+    if ($View -ne 'resized') {
+        [void][Capture]::RedrawWindow($handle, [IntPtr]::Zero, [IntPtr]::Zero, 0x581)
+    }
     [void][Capture]::DwmFlush()
     $frame = [Capture+Rect]::new()
     $bounds = [Capture+Rect]::new()
@@ -171,7 +186,8 @@ try {
     }
     if ($View -eq 'edit' -and !$process.HasExited -and $main) {
         for ($attempt=0; $attempt -lt 45; $attempt++) {
-            if (![Capture]::Tree($main).Contains('结束编辑')) { break }
+            $status = [Capture]::Tree($main)
+            if ($status.Contains('已清理') -or !$status.Contains('正在监视保存')) { break }
             Start-Sleep -Milliseconds 100
         }
     }

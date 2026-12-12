@@ -1,18 +1,20 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::{
+    cell::{Cell, RefCell},
     ffi::{OsString, c_void},
-    os::windows::ffi::OsStringExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::Path,
     path::PathBuf,
     ptr::null_mut,
 };
 use windows_sys::{
     Win32::{
         Foundation::*,
-        System::{Com::*, Ole::*},
+        System::{Com::*, Memory::*, Ole::*},
         UI::{Shell::*, WindowsAndMessaging::SendMessageW},
     },
-    core::{GUID, HRESULT},
+    core::{BOOL, GUID, HRESULT},
 };
 
 pub const DRAG: u32 = 0x8000 + 41;
@@ -33,13 +35,279 @@ struct DataVtable {
     add: Ref,
     release: Ref,
     get: unsafe extern "system" fn(*mut Data, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
-    get_here: usize,
+    get_here: unsafe extern "system" fn(*mut Data, *const FORMATETC, *mut STGMEDIUM) -> HRESULT,
     query_get: unsafe extern "system" fn(*mut Data, *const FORMATETC) -> HRESULT,
 }
 
 #[repr(C)]
 struct Data {
     vtable: *const DataVtable,
+}
+
+// Explorer copies real files and directories from CF_HDROP. Materialize them
+// when the target asks for the format, and keep them alive with the data object.
+#[repr(C)]
+struct Outgoing {
+    vtable: *const OutgoingVtable,
+    references: Cell<u32>,
+    staged: RefCell<Option<Option<Staged>>>,
+    prepare: Box<dyn Fn() -> Option<Staged>>,
+}
+
+#[repr(C)]
+struct OutgoingVtable {
+    base: DataVtable,
+    canonical: unsafe extern "system" fn(*mut Data, *const FORMATETC, *mut FORMATETC) -> HRESULT,
+    set: unsafe extern "system" fn(*mut Data, *const FORMATETC, *mut STGMEDIUM, BOOL) -> HRESULT,
+    formats: unsafe extern "system" fn(*mut Data, u32, *mut *mut c_void) -> HRESULT,
+    advise: unsafe extern "system" fn(
+        *mut Data,
+        *const FORMATETC,
+        u32,
+        *mut c_void,
+        *mut u32,
+    ) -> HRESULT,
+    unadvise: unsafe extern "system" fn(*mut Data, u32) -> HRESULT,
+    enum_advise: unsafe extern "system" fn(*mut Data, *mut *mut c_void) -> HRESULT,
+}
+
+pub struct Staged {
+    pub folder: PathBuf,
+    pub files: Vec<PathBuf>,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        crate::transfer::remove_staging(&self.folder);
+    }
+}
+
+pub unsafe fn drag_files(
+    owner: HWND,
+    prepare: impl Fn() -> Option<Staged> + 'static,
+) -> std::io::Result<bool> {
+    let object = Box::into_raw(Box::new(Outgoing {
+        vtable: &OUTGOING,
+        references: 1.into(),
+        staged: RefCell::new(None),
+        prepare: Box::new(prepare),
+    }));
+    let mut effect = DROPEFFECT_NONE;
+    let hr = SHDoDragDrop(
+        owner,
+        object.cast(),
+        null_mut(),
+        DROPEFFECT_COPY,
+        &mut effect,
+    );
+    release_outgoing(object.cast());
+    if hr < 0 {
+        Err(std::io::Error::from_raw_os_error(hr))
+    } else {
+        Ok(hr == DRAGDROP_S_DROP && effect & DROPEFFECT_COPY != 0)
+    }
+}
+
+unsafe extern "system" fn query_outgoing(
+    this: *mut c_void,
+    id: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    *out = null_mut();
+    let id = &*id;
+    if id.data2 == 0
+        && id.data3 == 0
+        && id.data4 == [0xc0, 0, 0, 0, 0, 0, 0, 0x46]
+        && matches!(id.data1, 0 | 0x10e)
+    {
+        *out = this;
+        add_outgoing(this);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn add_outgoing(this: *mut c_void) -> u32 {
+    let refs = &(*this.cast::<Outgoing>()).references;
+    refs.set(refs.get() + 1);
+    refs.get()
+}
+
+unsafe extern "system" fn release_outgoing(this: *mut c_void) -> u32 {
+    let object = this.cast::<Outgoing>();
+    let count = (*object).references.get() - 1;
+    if count == 0 {
+        std::mem::drop(Box::from_raw(object));
+    } else {
+        (*object).references.set(count);
+    }
+    count
+}
+
+unsafe extern "system" fn query_outgoing_format(_: *mut Data, format: *const FORMATETC) -> HRESULT {
+    let requested = &*format;
+    let available = file_format();
+    if requested.cfFormat != available.cfFormat {
+        DV_E_FORMATETC
+    } else if requested.dwAspect != available.dwAspect {
+        DV_E_DVASPECT
+    } else if requested.lindex != -1 {
+        DV_E_LINDEX
+    } else if requested.tymed & available.tymed == 0 {
+        DV_E_TYMED
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "system" fn get_outgoing(
+    data: *mut Data,
+    format: *const FORMATETC,
+    out: *mut STGMEDIUM,
+) -> HRESULT {
+    let status = query_outgoing_format(data, format);
+    if status != S_OK {
+        return status;
+    }
+    *out = STGMEDIUM::default();
+    let object = &*data.cast::<Outgoing>();
+    let Ok(mut staged) = object.staged.try_borrow_mut() else {
+        return E_ABORT;
+    };
+    let Some(staged) = staged.get_or_insert_with(|| (object.prepare)()) else {
+        return E_ABORT;
+    };
+    let mut names = Vec::new();
+    for path in &staged.files {
+        let path = path.as_os_str();
+        let name: Vec<_> = path.encode_wide().collect();
+        // canonicalize uses the verbatim prefix, which Shell PIDLs may reject.
+        if let Some(unc) = name.strip_prefix(&[92, 92, 63, 92, 85, 78, 67, 92]) {
+            names.extend_from_slice(&[92, 92]);
+            names.extend_from_slice(unc);
+        } else {
+            names.extend_from_slice(name.strip_prefix(&[92, 92, 63, 92]).unwrap_or(&name));
+        }
+        names.push(0);
+    }
+    names.push(0);
+    let offset = size_of::<DROPFILES>();
+    let handle = GlobalAlloc(GHND, offset + names.len() * 2);
+    if handle.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    let ptr = GlobalLock(handle);
+    if ptr.is_null() {
+        GlobalFree(handle);
+        return E_OUTOFMEMORY;
+    }
+    let header = &mut *ptr.cast::<DROPFILES>();
+    header.pFiles = offset as u32;
+    header.fWide = 1;
+    std::ptr::copy_nonoverlapping(
+        names.as_ptr(),
+        ptr.cast::<u8>().add(offset).cast(),
+        names.len(),
+    );
+    GlobalUnlock(handle);
+    (*out).tymed = TYMED_HGLOBAL as u32;
+    (*out).u.hGlobal = handle;
+    S_OK
+}
+
+static OUTGOING: OutgoingVtable = OutgoingVtable {
+    base: DataVtable {
+        query: query_outgoing,
+        add: add_outgoing,
+        release: release_outgoing,
+        get: get_outgoing,
+        get_here,
+        query_get: query_outgoing_format,
+    },
+    canonical,
+    set: set_data,
+    formats: enum_formats,
+    advise,
+    unadvise,
+    enum_advise,
+};
+
+unsafe extern "system" fn get_here(
+    _: *mut Data,
+    _: *const FORMATETC,
+    _: *mut STGMEDIUM,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn canonical(
+    _: *mut Data,
+    _: *const FORMATETC,
+    out: *mut FORMATETC,
+) -> HRESULT {
+    (*out).ptd = null_mut();
+    DATA_S_SAMEFORMATETC
+}
+
+unsafe extern "system" fn set_data(
+    _: *mut Data,
+    _: *const FORMATETC,
+    _: *mut STGMEDIUM,
+    _: BOOL,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "system" fn advise(
+    _: *mut Data,
+    _: *const FORMATETC,
+    _: u32,
+    _: *mut c_void,
+    _: *mut u32,
+) -> HRESULT {
+    OLE_E_ADVISENOTSUPPORTED
+}
+
+unsafe extern "system" fn unadvise(_: *mut Data, _: u32) -> HRESULT {
+    OLE_E_ADVISENOTSUPPORTED
+}
+
+unsafe extern "system" fn enum_advise(_: *mut Data, _: *mut *mut c_void) -> HRESULT {
+    OLE_E_ADVISENOTSUPPORTED
+}
+
+unsafe extern "system" fn enum_formats(
+    _: *mut Data,
+    direction: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    *out = null_mut();
+    if direction == DATADIR_GET as u32 {
+        SHCreateStdEnumFmtEtc(1, &file_format(), out)
+    } else {
+        E_NOTIMPL
+    }
+}
+
+impl Staged {
+    pub fn create(base: &Path, names: &[crate::remote::Entry]) -> crate::remote::Result<Self> {
+        let parent = base.join("drag");
+        std::fs::create_dir_all(&parent)?;
+        let folder = parent.join(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let files = names
+            .iter()
+            .map(|entry| crate::transfer::local_child(&folder, &entry.name))
+            .collect::<crate::remote::Result<_>>()?;
+        std::fs::create_dir(&folder)?;
+        Ok(Self { folder, files })
+    }
 }
 
 #[repr(C)]
@@ -270,7 +538,7 @@ impl Drop for Ole {
 mod tests {
     use super::*;
     use std::{cell::RefCell, ptr::null};
-    use windows_sys::Win32::{System::Memory::*, UI::WindowsAndMessaging::*};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     thread_local! {
         static RECEIVED: RefCell<Option<Files>> = const { RefCell::new(None) };
@@ -383,7 +651,7 @@ mod tests {
                 add: data_ref,
                 release: data_ref,
                 get: data_get,
-                get_here: 0,
+                get_here,
                 query_get: query_files,
             };
             let mut object = Data {

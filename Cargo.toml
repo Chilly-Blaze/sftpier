@@ -39,6 +39,7 @@ features = [
 ]
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true

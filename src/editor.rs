@@ -229,7 +229,7 @@ impl Editing {
     fn upload(&mut self, remote: &Remote, current: Revision) -> Result<()> {
         let mut local = File::open(&self.file)?;
         let temp = join(
-            parent(&self.recovery.remote),
+            parent(&self.recovery.remote, remote.platform),
             &format!(".sftpier-{}.pending", unique_id()),
         );
         let stat = remote.sftp.lstat(Path::new(&self.recovery.remote))?;

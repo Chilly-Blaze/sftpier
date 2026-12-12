@@ -9,6 +9,23 @@ use std::{
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Platform {
+    #[default]
+    Linux,
+    Windows,
+}
+
+impl Platform {
+    pub fn defaults(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Linux => ("root", "/"),
+            Self::Windows => ("", "/C:/"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
@@ -16,7 +33,13 @@ pub struct Profile {
     pub port: u16,
     pub user: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "is_linux")]
+    pub platform: Platform,
     secret: Vec<u8>,
+}
+
+fn is_linux(platform: &Platform) -> bool {
+    *platform == Platform::Linux
 }
 
 impl Profile {
@@ -50,6 +73,7 @@ impl Profile {
             port,
             user,
             path,
+            platform: previous.map_or_default(|profile| profile.platform),
             secret,
         })
     }

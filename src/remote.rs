@@ -1,5 +1,5 @@
 use crate::{
-    config::{Profile, atomic_json},
+    config::{Platform, Profile, atomic_json},
     editor::{Editing, Update},
     transfer::{self, Progress, Stop, Transfer},
 };
@@ -39,18 +39,43 @@ pub struct Directory {
     pub path: String,
     pub entries: Vec<Entry>,
     pub skipped: usize,
+    pub platform: Platform,
 }
 
 pub fn join(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
-pub fn parent(path: &str) -> &str {
-    let prefix = path
-        .trim_end_matches('/')
-        .rsplit_once('/')
-        .map(|(prefix, _)| prefix);
-    prefix.filter(|s| !s.is_empty()).unwrap_or("/")
+pub fn parent(path: &str, platform: Platform) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    let drive_root = |path: &str| {
+        platform == Platform::Windows
+            && drive(path.strip_prefix('/').unwrap_or(path))
+            && path.ends_with(':')
+    };
+    if drive_root(trimmed) {
+        return path;
+    }
+    match trimmed.rsplit_once('/') {
+        Some((prefix, _)) if drive_root(prefix) => &path[..prefix.len() + 1],
+        Some((prefix, _)) if !prefix.is_empty() => prefix,
+        _ => "/",
+    }
+}
+
+fn drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+}
+
+pub fn windows_path(path: &str) -> String {
+    let mut path = path.replace('\\', "/");
+    if drive(&path) {
+        path.insert(0, '/');
+    }
+    if path.len() == 3 && path.starts_with('/') && drive(&path[1..]) {
+        path.push('/');
+    }
+    path
 }
 
 pub fn valid_leaf(name: &str) -> bool {
@@ -64,6 +89,7 @@ pub fn failure(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
 pub struct Remote {
     pub(crate) sftp: Sftp,
     pub(crate) session: Session,
+    pub(crate) platform: Platform,
 }
 
 impl Remote {
@@ -86,7 +112,11 @@ impl Remote {
         let sftp = session
             .sftp()
             .map_err(|e| failure(format!("无法启动 SFTP：{e}")))?;
-        Ok(Self { sftp, session })
+        Ok(Self {
+            sftp,
+            session,
+            platform: profile.platform,
+        })
     }
 
     fn browse(&self, path: &str) -> Result<Directory> {
@@ -94,19 +124,38 @@ impl Remote {
             self.sftp.realpath(Path::new(path))
         }))
         .map_err(|_| failure("服务器返回的远程路径无法以 UTF-8 表示。"))??;
-        let path = resolved
-            .to_str()
+        // Older profiles have no platform field, so also recognize a drive path
+        // when the server itself returns one without a leading slash.
+        let raw = resolved.to_str().unwrap_or_default();
+        let platform = if drive(raw) {
+            Platform::Windows
+        } else {
+            self.platform
+        };
+        let normalized;
+        let path = if platform == Platform::Windows {
+            normalized = windows_path(raw);
+            normalized.as_str()
+        } else {
+            raw
+        };
+        let path = Some(path)
             .filter(|s| s.starts_with('/') && !s.contains(['\\', '\0']))
             .ok_or_else(|| failure("服务器返回了无效的绝对路径。"))?;
-        let path = match path.trim_end_matches('/') {
-            "" => "/".to_owned(),
-            trimmed => trimmed.to_owned(),
+        let trimmed = path.trim_end_matches('/');
+        let path = if trimmed.is_empty() {
+            "/".into()
+        } else if platform == Platform::Windows {
+            windows_path(trimmed)
+        } else {
+            trimmed.into()
         };
         let (entries, skipped) = self.entries(&path)?;
         Ok(Directory {
             path,
             entries,
             skipped,
+            platform,
         })
     }
 
@@ -176,7 +225,44 @@ impl Remote {
                 }
                 Err(failure("无法分配副本名称。"))
             }
+            Mutation::Delete(names) => {
+                for name in &names {
+                    require_leaf(name)?;
+                }
+                for name in &names {
+                    self.delete_tree(&join(directory, name), 0)?;
+                }
+                let label = if names.len() == 1 {
+                    names.into_iter().next().unwrap()
+                } else {
+                    format!("{} 个项目", names.len())
+                };
+                Ok((label, "已删除"))
+            }
         }
+    }
+
+    fn delete_tree(&self, path: &str, depth: u32) -> Result<()> {
+        if depth > 256 {
+            return Err(failure("目录嵌套超过 256 层。"));
+        }
+        let target = Path::new(path);
+        let delete = || -> Result<()> {
+            if self.sftp.lstat(target)?.is_dir() {
+                let (children, skipped) = self.entries(path)?;
+                if skipped > 0 {
+                    return Err(failure("目录包含无法删除的文件名。"));
+                }
+                for entry in children {
+                    self.delete_tree(&join(path, &entry.name), depth + 1)?;
+                }
+                self.sftp.rmdir(target)?;
+            } else {
+                self.sftp.unlink(target)?;
+            }
+            Ok(())
+        };
+        delete().map_err(|e| failure(format!("{path}：{e}")))
     }
 
     fn copy_tree(
@@ -365,6 +451,7 @@ pub enum Mutation {
     Create(String),
     Rename { from: String, to: String },
     Copy(String),
+    Delete(Vec<String>),
 }
 
 pub enum Command {
@@ -403,6 +490,10 @@ pub enum Event {
     Transferred {
         count: usize,
         directory: Option<Directory>,
+    },
+    MutationFailed {
+        directory: Option<Directory>,
+        message: String,
     },
     Failed(String),
 }
@@ -511,6 +602,7 @@ impl Worker {
                         Err(e) => Event::Failed(format!("传输：{e}")),
                     },
                     Command::Mutate { directory, action } => {
+                        let deleting = matches!(action, Mutation::Delete(_));
                         match remote.mutate(&directory, action) {
                             Ok((name, action)) => match remote.browse(&directory) {
                                 Ok(directory) => Event::Changed {
@@ -519,6 +611,10 @@ impl Worker {
                                     action,
                                 },
                                 Err(e) => Event::Failed(format!("{action} {name}，刷新失败：{e}")),
+                            },
+                            Err(e) if deleting => Event::MutationFailed {
+                                directory: remote.browse(&directory).ok(),
+                                message: format!("删除中断，部分项目可能已删除：{e}"),
                             },
                             Err(e) => Event::Failed(format!("远程操作失败：{e}")),
                         }
@@ -542,9 +638,13 @@ mod tests {
     fn posix_paths_and_leaf_validation() {
         assert_eq!(join("/", "示例"), "/示例");
         assert_eq!(join("/srv/a", "x"), "/srv/a/x");
-        assert_eq!(parent("/srv/a"), "/srv");
-        assert_eq!(parent("/srv"), "/");
-        assert_eq!(parent("/"), "/");
+        assert_eq!(parent("/srv/a", Platform::Linux), "/srv");
+        assert_eq!(parent("/srv", Platform::Linux), "/");
+        assert_eq!(parent("/", Platform::Linux), "/");
+        assert_eq!(parent("/C:/", Platform::Linux), "/");
+        assert_eq!(parent("/C:/", Platform::Windows), "/C:/");
+        assert_eq!(parent("/C:/Users", Platform::Windows), "/C:/");
+        assert_eq!(windows_path(r"D:\Users\Alex"), "/D:/Users/Alex");
         assert!(valid_leaf("实验 : 1"));
         for name in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
             assert!(!valid_leaf(name));
@@ -657,18 +757,23 @@ mod tests {
                 .0,
             "新建_copy.txt"
         );
-        for name in ["新建.txt", "新建_copy.txt", "新目录/child.txt"] {
+        assert!(
             remote
-                .sftp
-                .unlink(Path::new(&join(&test_dir, name)))
-                .unwrap();
-        }
-        for name in ["新目录", "新目录_copy"] {
-            remote
-                .sftp
-                .rmdir(Path::new(&join(&test_dir, name)))
-                .unwrap();
-        }
+                .mutate(&test_dir, Mutation::Delete(vec!["..".into()]))
+                .is_err()
+        );
+        remote
+            .mutate(
+                &test_dir,
+                Mutation::Delete(
+                    ["新建.txt", "新建_copy.txt", "新目录", "新目录_copy"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect(),
+                ),
+            )
+            .unwrap();
+        assert!(remote.browse(&test_dir).unwrap().entries.is_empty());
         remote.sftp.rmdir(Path::new(&test_dir)).unwrap();
         let upload_name = format!("本地项目-{}", std::process::id());
         let separate_name = format!("single-{}.txt", std::process::id());

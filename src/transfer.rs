@@ -404,6 +404,23 @@ fn remove_local_file(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+pub fn remove_staging(path: &Path) {
+    if fs::remove_dir_all(path).is_ok() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let child = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                remove_staging(&child);
+            } else {
+                let _ = remove_local_file(&child);
+            }
+        }
+        let _ = fs::remove_dir(path);
+    }
+}
+
 fn check_depth(stop: &Stop, depth: usize) -> Result<()> {
     check_stop(stop)?;
     if depth > 256 {

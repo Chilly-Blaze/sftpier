@@ -1,7 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    config::{Profile, Profiles},
+    config::{Platform, Profile, Profiles},
     dialog,
     remote::{self, Command, Directory, Event, Mutation, Worker},
     win::*,
@@ -40,14 +40,9 @@ const DOWNLOAD: u16 = 119;
 const CANCEL_TRANSFER: u16 = 120;
 const OPEN: u16 = 121;
 const END_EDIT: u16 = 122;
-const ACTIONS: &[(u16, &str, i32)] = &[
-    (CREATE_FILE, "新建文件", 113),
-    (RENAME, "重命名", 85),
-    (COPY, "原地复制", 98),
-    (UPLOAD, "上传文件", 88),
-    (DOWNLOAD, "下载所选", 90),
-    (OPEN, "打开", 66),
-];
+const REMOVE: u16 = 123;
+const OPEN_FOLDER: u16 = 124;
+const DRAG_OUT: u32 = WM_APP + 4;
 const REMOTE_BUTTONS: [(u16, &str, i32); 4] = [
     (GO, "转到", 62),
     (UP, "↑ 上级", 76),
@@ -72,7 +67,6 @@ struct App {
     path: HWND,
     remote_buttons: Vec<(HWND, i32)>,
     directory: Option<Directory>,
-    actions: Vec<(HWND, i32)>,
     pulse: Option<(usize, std::time::Instant)>,
     session: Option<Worker>,
     session_name: String,
@@ -80,7 +74,6 @@ struct App {
     registration: Option<drop_target::Registration>,
     progress: Option<Progress>,
     progress_bar: HWND,
-    cancel_transfer: HWND,
     stop: Option<Stop>,
     shown_progress: u32,
     drag: Option<Option<usize>>,
@@ -93,7 +86,6 @@ struct App {
     editing: bool,
     edit_status: String,
     edit_failed: bool,
-    end_edit: HWND,
     normal: HFONT,
     title: HFONT,
     canvas: HBRUSH,
@@ -142,23 +134,11 @@ impl App {
                 (control, *width)
             })
             .collect();
-        let actions = ACTIONS
-            .iter()
-            .map(|(id, title, width)| {
-                let control = button(hwnd, *id, title);
-                ShowWindow(control, SW_HIDE);
-                (control, *width)
-            })
-            .collect();
         let progress_bar = child(hwnd, "msctls_progress32", "", PBS_SMOOTH, 0, 0);
         SendMessageW(progress_bar, PBM_SETRANGE32, 0, 10_000);
         SetWindowTheme(progress_bar, wide("").as_ptr(), wide("").as_ptr());
         SendMessageW(progress_bar, PBM_SETBARCOLOR, 0, ROSE as isize);
         SendMessageW(progress_bar, PBM_SETBKCOLOR, 0, BLUSH as isize);
-        let cancel_transfer = button(hwnd, CANCEL_TRANSFER, "取消传输");
-        ShowWindow(cancel_transfer, SW_HIDE);
-        let end_edit = button(hwnd, END_EDIT, "结束编辑");
-        ShowWindow(end_edit, SW_HIDE);
         let registration = drop_target::Registration::register(list, hwnd);
         if let Err(e) = &registration {
             error(hwnd, &format!("无法注册文件拖放：{e}"));
@@ -173,7 +153,6 @@ impl App {
             path,
             remote_buttons,
             directory: None,
-            actions,
             pulse: None,
             session: None,
             session_name: String::new(),
@@ -181,7 +160,6 @@ impl App {
             registration: registration.ok(),
             progress: None,
             progress_bar,
-            cancel_transfer,
             stop: None,
             shown_progress: 0,
             drag: None,
@@ -194,7 +172,6 @@ impl App {
             editing: false,
             edit_status: String::new(),
             edit_failed: false,
-            end_edit,
             normal: null_mut(),
             title: null_mut(),
             canvas: CreateSolidBrush(CANVAS),
@@ -211,14 +188,7 @@ impl App {
         set_font(self.status, normal);
         set_font(self.search, normal);
         set_font(self.path, normal);
-        set_font(self.cancel_transfer, normal);
-        set_font(self.end_edit, normal);
-        for &(hwnd, _) in self
-            .buttons
-            .iter()
-            .chain(&self.remote_buttons)
-            .chain(&self.actions)
-        {
+        for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons) {
             set_font(hwnd, normal);
         }
         DeleteObject(self.normal);
@@ -239,6 +209,18 @@ impl App {
             0
         };
         let mut right = rect.right - s(28);
+        // Paint only after all siblings have reached their new positions.
+        let move_control = |control, x, y, width, height| {
+            SetWindowPos(
+                control,
+                null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
+            );
+        };
         let (field, buttons) = if self.directory.is_some() {
             (self.path, &self.remote_buttons)
         } else {
@@ -246,18 +228,13 @@ impl App {
         };
         for &(button, width) in buttons.iter().rev() {
             right -= s(width);
-            MoveWindow(button, right, s(105), s(width), s(35), 1);
+            move_control(button, right, s(105), s(width), s(35));
             right -= s(8);
         }
-        MoveWindow(field, s(28), s(107), (right - s(28)).max(1), s(31), 1);
-        let top = if self.directory.is_some() { 196 } else { 151 };
+        move_control(field, s(28), s(107), (right - s(28)).max(1), s(31));
+        let top = 151;
         let list_height = (rect.bottom - s(top + 51) - dy).max(1);
-        let mut left = s(28);
-        for &(button, width) in &self.actions {
-            MoveWindow(button, left, s(150), s(width), s(34), 1);
-            left += s(width + 8);
-        }
-        MoveWindow(self.list, s(28), s(top) + dy, w, list_height, 1);
+        move_control(self.list, s(28), s(top) + dy, w, list_height);
         let widths = if self.directory.is_some() {
             let time = s(176);
             let size = s(96);
@@ -272,53 +249,30 @@ impl App {
         let in_transfer = self.progress.is_some();
         let progress_width = s(170);
         let reserved = if in_transfer {
-            progress_width + s(108)
-        } else if self.editing {
-            s(98)
+            progress_width + s(12)
         } else {
             0
         };
-        ShowWindow(
-            self.end_edit,
-            if self.editing && !in_transfer {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        MoveWindow(
-            self.end_edit,
-            rect.right - s(114),
-            rect.bottom - s(46),
-            s(86),
-            s(32),
-            1,
-        );
-        MoveWindow(
+        move_control(
             self.progress_bar,
-            rect.right - s(126) - progress_width,
+            rect.right - s(28) - progress_width,
             rect.bottom - s(35),
             progress_width,
             s(12),
-            1,
         );
-        MoveWindow(
-            self.cancel_transfer,
-            rect.right - s(114),
-            rect.bottom - s(46),
-            s(86),
-            s(32),
-            1,
-        );
-        MoveWindow(
+        move_control(
             self.status,
             s(28),
             rect.bottom - s(42),
             (w - reserved).max(1),
             s(29),
-            1,
         );
-        invalidate(hwnd);
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ALLCHILDREN,
+        );
     }
 
     unsafe fn status(&mut self, message: &str, color: u32) {
@@ -399,21 +353,11 @@ impl App {
         for &(button, _) in &self.buttons[1..] {
             EnableWindow(button, i32::from(enabled));
         }
-        let picked = self.chosen();
-        for (index, &(button, _)) in self.actions.iter().enumerate() {
-            let enabled = !self.busy
-                && match index {
-                    0 => true,
-                    1 => picked.is_some(),
-                    2 => picked.is_some_and(|entry| entry.file() || entry.dir()),
-                    3 => self.directory.is_some(),
-                    4 => self.directory.is_some() && !selected(self.list).is_empty(),
-                    _ => !self.editing && picked.is_some_and(remote::Entry::file),
-                };
-            EnableWindow(button, i32::from(enabled));
-        }
         for (index, &(button, _)) in self.remote_buttons.iter().enumerate() {
-            let root = self.directory.as_ref().is_some_and(|dir| dir.path == "/");
+            let root = self
+                .directory
+                .as_ref()
+                .is_some_and(|dir| remote::parent(&dir.path, dir.platform) == dir.path);
             EnableWindow(
                 button,
                 i32::from(if index == 3 {
@@ -445,7 +389,7 @@ impl App {
             ShowWindow(button, profile_visibility);
         }
         ShowWindow(self.path, remote_visibility);
-        for &(button, _) in self.remote_buttons.iter().chain(&self.actions) {
+        for &(button, _) in &self.remote_buttons {
             ShowWindow(button, remote_visibility);
         }
         SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
@@ -536,7 +480,6 @@ impl App {
         match &event {
             Event::EditSaved(name) => {
                 self.edit_failed = false;
-                label(self.end_edit, "结束编辑");
                 self.status_color = STATUS_TEXT_SUCCESS;
                 self.edit_status = format!("已回传 · {name}");
                 if self.stop.is_none() {
@@ -549,7 +492,6 @@ impl App {
                 self.edit_failed = false;
                 self.status_color = STATUS_TEXT_SUCCESS;
                 self.edit_status.clear();
-                ShowWindow(self.end_edit, SW_HIDE);
                 self.layout(hwnd);
                 self.selection_changed();
                 label(self.status, &format!("编辑结束 · 已清理 {name}"));
@@ -572,7 +514,6 @@ impl App {
             }
             Event::EditFailed(message) => {
                 self.edit_failed = true;
-                label(self.end_edit, "保留副本");
                 self.status_color = FAILURE;
                 self.edit_status.clone_from(message);
                 if self.stop.is_none() {
@@ -587,7 +528,6 @@ impl App {
         self.status_color = MUTED;
         self.pulse = None;
         self.stop = None;
-        ShowWindow(self.cancel_transfer, SW_HIDE);
         match event {
             Event::Ready(dir) => {
                 self.directory = Some(dir);
@@ -641,7 +581,7 @@ impl App {
                 self.status(&format!("{action} · {name}"), STATUS_TEXT_SUCCESS);
             }
             Event::Transferred { count, directory } => {
-                if let Some(dir) = directory {
+                if let Some(dir) = directory.filter(|_| !self.dragging_out) {
                     self.directory = Some(dir);
                     self.render_directory();
                 }
@@ -653,15 +593,17 @@ impl App {
                 if self.editing {
                     self.clear_progress(hwnd);
                 }
-                self.status(&format!("传输完成 · {count} 个项目"), STATUS_TEXT_SUCCESS);
+                if self.dragging_out {
+                    self.status("文件已就绪，交由 Windows 复制…", MUTED);
+                } else {
+                    self.status(&format!("传输完成 · {count} 个项目"), STATUS_TEXT_SUCCESS);
+                }
             }
             Event::EditOpened(name) => {
                 self.editing = true;
                 self.edit_failed = false;
-                label(self.end_edit, "结束编辑");
                 self.edit_status = format!("正在监视保存 · {name}");
                 label(self.status, &self.edit_status);
-                ShowWindow(self.end_edit, SW_SHOW);
                 self.layout(hwnd);
                 self.selection_changed();
             }
@@ -670,6 +612,15 @@ impl App {
             | Event::EditFinished(_)
             | Event::EditFailed(_)
             | Event::EditKept(_) => unreachable!(),
+            Event::MutationFailed { directory, message } => {
+                if let Some(dir) = directory {
+                    self.directory = Some(dir);
+                    self.render_directory();
+                }
+                self.selection_changed();
+                self.status(&message, FAILURE);
+                error(hwnd, &message);
+            }
             Event::Failed(message) => {
                 self.clear_progress(hwnd);
                 if self.directory.is_none() {
@@ -705,7 +656,6 @@ impl App {
     unsafe fn clear_progress(&mut self, hwnd: HWND) {
         if self.progress.take().is_some() {
             ShowWindow(self.progress_bar, SW_HIDE);
-            ShowWindow(self.cancel_transfer, SW_HIDE);
             self.layout(hwnd);
         }
     }
@@ -742,8 +692,6 @@ impl App {
         self.shown_progress = 0;
         SendMessageW(self.progress_bar, PBM_SETPOS, 0, 0);
         ShowWindow(self.progress_bar, SW_SHOW);
-        ShowWindow(self.cancel_transfer, SW_SHOW);
-        EnableWindow(self.cancel_transfer, 1);
         self.layout(hwnd);
         self.selection_changed();
         self.update_progress();
@@ -807,7 +755,6 @@ impl App {
             if let Some(stop) = &self.stop {
                 stop.store(true, Ordering::Relaxed);
             }
-            EnableWindow(self.cancel_transfer, 0);
             self.update_progress();
             return;
         }
@@ -973,6 +920,26 @@ impl App {
                 .chosen()
                 .filter(|entry| entry.file() || entry.dir())
                 .map(|entry| Mutation::Copy(entry.name.clone())),
+            REMOVE => {
+                let names: Vec<_> = selected(self.list)
+                    .into_iter()
+                    .filter_map(|i| dir.entries.get(i).map(|entry| entry.name.clone()))
+                    .collect();
+                let question = match names.as_slice() {
+                    [] => return,
+                    [name] => {
+                        format!("永久删除远程项目“{name}”？如果是文件夹，其中的内容也会删除。")
+                    }
+                    names => format!("永久删除选中的 {} 个远程项目及其中的内容？", names.len()),
+                };
+                (MessageBoxW(
+                    hwnd,
+                    wide(&question).as_ptr(),
+                    wide("删除远程项目").as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) == IDYES)
+                    .then_some(Mutation::Delete(names))
+            }
             _ => return,
         };
         if let Some(action) = action
@@ -992,25 +959,99 @@ impl App {
     }
 
     unsafe fn context_menu(&self, hwnd: HWND, lp: LPARAM) {
-        if self.directory.is_none() {
+        if self.directory.is_none() || (self.busy && self.stop.is_none()) {
             return;
         }
         let mut x = (lp as u16 as i16) as i32;
         let mut y = ((lp >> 16) as u16 as i16) as i32;
-        if x == -1 && y == -1 {
+        let keyboard = x == -1 && y == -1;
+        let indices = selected(self.list);
+        if keyboard {
             let mut bounds = RECT::default();
-            GetWindowRect(self.list, &mut bounds);
-            x = bounds.left + scale(hwnd, 24);
-            y = bounds.top + scale(hwnd, 32);
+            if let Some(&index) = indices.first() {
+                SendMessageW(
+                    self.list,
+                    LVM_GETITEMRECT,
+                    index,
+                    &mut bounds as *mut _ as isize,
+                );
+                let mut anchor = POINT {
+                    x: bounds.left,
+                    y: bounds.bottom,
+                };
+                ClientToScreen(self.list, &mut anchor);
+                x = anchor.x + scale(hwnd, 24);
+                y = anchor.y;
+            } else {
+                GetWindowRect(self.list, &mut bounds);
+                x = bounds.left + scale(hwnd, 24);
+                y = bounds.top + scale(hwnd, 32);
+            }
         }
+        let hit = if keyboard {
+            indices.first().copied()
+        } else {
+            self.hit_row(POINT { x, y })
+        };
         let menu = CreatePopupMenu();
-        for (index, &(id, title, _)) in ACTIONS.iter().enumerate() {
-            let enabled = IsWindowEnabled(self.actions[index].0) != 0;
-            AppendMenuW(
-                menu,
-                MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED },
-                id as usize,
-                wide(title).as_ptr(),
+        let add = |id, title| {
+            AppendMenuW(menu, MF_STRING, id as usize, wide(title).as_ptr());
+        };
+        if self.stop.is_some() {
+            add(CANCEL_TRANSFER, "取消传输");
+        } else if let (Some(index), Some(dir)) = (hit, &self.directory) {
+            let already_selected = indices.contains(&index);
+            if !already_selected {
+                let state = LVITEMW {
+                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    self.list,
+                    LVM_SETITEMSTATE,
+                    usize::MAX,
+                    &state as *const _ as isize,
+                );
+                select(self.list, index);
+            }
+            let entries = if already_selected {
+                indices.as_slice()
+            } else {
+                std::slice::from_ref(&index)
+            };
+            if let [index] = entries
+                && let Some(entry) = dir.entries.get(*index)
+            {
+                if entry.dir() {
+                    add(OPEN_FOLDER, "打开文件夹");
+                } else if entry.file() && !self.editing {
+                    add(OPEN, "打开");
+                }
+                add(RENAME, "重命名");
+                if entry.file() || entry.dir() {
+                    add(COPY, "原地复制");
+                }
+            }
+            if entries.iter().all(|i| {
+                dir.entries
+                    .get(*i)
+                    .is_some_and(|entry| entry.file() || entry.dir())
+            }) {
+                add(DOWNLOAD, "下载所选");
+            }
+            add(REMOVE, "删除");
+        } else {
+            add(CREATE_FILE, "新建文件");
+            add(UPLOAD, "上传文件");
+        }
+        if self.editing && !self.busy {
+            add(
+                END_EDIT,
+                if self.edit_failed {
+                    "保留编辑副本"
+                } else {
+                    "结束编辑"
+                },
             );
         }
         let choice = TrackPopupMenu(
@@ -1040,7 +1081,7 @@ impl App {
                     self.switch(hwnd, false);
                     self.populate();
                 }
-                CREATE_FILE | RENAME | COPY => self.mutate(hwnd, id),
+                CREATE_FILE | RENAME | COPY | REMOVE => self.mutate(hwnd, id),
                 UPLOAD | DOWNLOAD | CANCEL_TRANSFER => self.transfer_command(hwnd, id),
                 END_EDIT => self.end_edit(hwnd),
                 OPEN => {
@@ -1048,17 +1089,20 @@ impl App {
                         self.open_file(&entry.name.clone());
                     }
                 }
-                UP => self.browse(remote::parent(&dir.path).to_owned()),
+                UP => self.browse(remote::parent(&dir.path, dir.platform).to_owned()),
                 REFRESH => self.browse(dir.path.clone()),
                 GO => {
-                    let input = text(self.path);
+                    let mut input = text(self.path);
+                    if dir.platform == Platform::Windows {
+                        input = remote::windows_path(&input);
+                    }
                     if input.starts_with('/') {
                         self.browse(input);
                     } else {
                         self.browse(remote::join(&dir.path, &input));
                     }
                 }
-                CONNECT => {
+                CONNECT | OPEN_FOLDER => {
                     if let Some(entry) = self.chosen() {
                         if entry.dir() {
                             self.browse(remote::join(&dir.path, &entry.name));
@@ -1121,6 +1165,96 @@ impl App {
                 label(self.status, "连接列表已保存。");
             }
             Err(e) => error(hwnd, &e.to_string()),
+        }
+    }
+}
+
+unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
+    if GetAsyncKeyState(VK_LBUTTON as i32) >= 0 {
+        return;
+    }
+    let (base, source, entries) = {
+        let mut app = cell.borrow_mut();
+        let Some(dir) = &app.directory else {
+            return;
+        };
+        if app.busy || app.dragging_out {
+            return;
+        }
+        let entries: Vec<_> = selected(app.list)
+            .into_iter()
+            .filter_map(|index| dir.entries.get(index).cloned())
+            .collect();
+        if entries.is_empty() || entries.iter().any(|entry| !entry.dir() && !entry.file()) {
+            return;
+        }
+        let args = (app.profiles.base.clone(), dir.path.clone(), entries);
+        app.dragging_out = true;
+        app.status("拖到 Windows 文件夹以下载", MUTED);
+        args
+    };
+
+    let result = drop_target::drag_files(hwnd, move || {
+        let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+        let cell = data.as_ref()?;
+        let staged = match drop_target::Staged::create(&base, &entries) {
+            Ok(staged) => staged,
+            Err(e) => {
+                cell.borrow_mut()
+                    .status(&format!("无法准备拖出：{e}"), FAILURE);
+                return None;
+            }
+        };
+        let mut app = cell.borrow_mut();
+        app.launch_transfer(
+            hwnd,
+            Transfer::Download {
+                entries: entries.clone(),
+                source: source.clone(),
+                target: staged.folder.clone(),
+            },
+        );
+        if !app.busy {
+            app.status("无法开始拖出下载。", FAILURE);
+            return None;
+        }
+        drop(app);
+        loop {
+            let mut msg = MSG::default();
+            // OLE owns keyboard and mouse input during a drag. Leave those messages
+            // queued so a release or Escape during the download reaches its loop.
+            while PeekMessageW(&mut msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            RedrawWindow(
+                hwnd,
+                std::ptr::null(),
+                null_mut(),
+                RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+            let app = cell.borrow();
+            if !app.busy {
+                return (app.status_color != FAILURE
+                    && staged.files.iter().all(|file| file.exists()))
+                .then_some(staged);
+            }
+            drop(app);
+            if GetAsyncKeyState(VK_ESCAPE as i32) < 0
+                && let Some(stop) = &cell.borrow().stop
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    });
+    let mut app = cell.borrow_mut();
+    app.dragging_out = false;
+    app.clear_progress(hwnd);
+    if app.status_color != FAILURE {
+        match result {
+            Ok(true) => app.status("已交给 Windows 复制", STATUS_TEXT_SUCCESS),
+            Ok(false) => app.status("已取消拖出", MUTED),
+            Err(e) => app.status(&format!("拖出失败：{e}"), FAILURE),
         }
     }
 }
@@ -1201,21 +1335,26 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     if msg == WM_DRAWITEM && lp != 0 {
         let item = &*(lp as *const DRAWITEMSTRUCT);
         if item.CtlType == ODT_BUTTON {
-            draw_button(
-                item,
-                matches!(item.CtlID as u16, ADD | CONNECT | CREATE_FILE),
-            );
+            draw_button(item, matches!(item.CtlID as u16, ADD | CONNECT));
             return 1;
         }
     }
     if !data.is_null() && msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Box::from_raw(data));
+    } else if msg == DRAG_OUT
+        && let Some(cell) = data.as_ref()
+    {
+        drag_out(hwnd, cell);
+        return 0;
     } else if let Some(cell) = data.as_ref()
         && let Ok(mut app) = cell.try_borrow_mut()
     {
         match msg {
             WM_COMMAND => {
+                if app.dragging_out && wp as u16 != CANCEL_TRANSFER {
+                    return 0;
+                }
                 let id = wp as u16;
                 if id != SEARCH || (wp >> 16) as u32 == EN_CHANGE {
                     app.command(hwnd, id);
@@ -1234,7 +1373,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 }
                 return 0;
             }
-            drop_target::DRAG if app.directory.is_some() && !app.busy => {
+            drop_target::DRAG if app.directory.is_some() && !app.busy && !app.dragging_out => {
                 let item = app.drop_directory(*(lp as *const POINT));
                 app.drag_state(hwnd, Some(item));
                 return 1;
@@ -1243,7 +1382,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 app.drag_state(hwnd, None);
                 return 0;
             }
-            drop_target::DROP if !app.busy => {
+            drop_target::DROP if !app.busy && !app.dragging_out => {
                 let drop = &mut *(lp as *mut drop_target::Files);
                 let selected = app.drop_directory(drop.point);
                 if let Some(dir) = &app.directory {
@@ -1260,24 +1399,6 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     return 1;
                 }
             }
-            WM_LBUTTONUP if app.dragging_out => {
-                app.dragging_out = false;
-                ReleaseCapture();
-                let mut point = POINT::default();
-                GetCursorPos(&mut point);
-                let under = WindowFromPoint(point);
-                if under != app.list && IsChild(app.list, under) == 0 {
-                    PostMessageW(hwnd, WM_COMMAND, DOWNLOAD as usize, 0);
-                } else {
-                    app.status("已连接", MUTED);
-                }
-                return 0;
-            }
-            WM_CAPTURECHANGED if app.dragging_out => {
-                app.dragging_out = false;
-                app.status("已连接", MUTED);
-                return 0;
-            }
             WM_CONTEXTMENU if wp as HWND == app.list => {
                 app.context_menu(hwnd, lp);
                 return 0;
@@ -1291,9 +1412,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                             return 0;
                         }
                         LVN_BEGINDRAG if app.directory.is_some() && !app.busy => {
-                            app.dragging_out = true;
-                            SetCapture(hwnd);
-                            app.status("拖出文件列表后选择下载目录", MUTED);
+                            PostMessageW(hwnd, DRAG_OUT, 0, 0);
                             return 0;
                         }
                         LVN_ITEMCHANGED => {
@@ -1370,6 +1489,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     suggested.bottom - suggested.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                app.layout(hwnd);
                 return 0;
             }
             WM_GETMINMAXINFO => {
@@ -1455,6 +1575,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 app.transfer_command(hwnd, CANCEL_TRANSFER);
                 return 0;
             }
+            WM_CLOSE if app.dragging_out => return 0,
             WM_CLOSE if app.editing => {
                 app.end_edit(hwnd);
                 return 0;
