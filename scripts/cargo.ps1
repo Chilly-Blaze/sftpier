@@ -7,6 +7,11 @@ $env:TEMP = Join-Path $root '.work\tmp'
 $env:TMP = $env:TEMP
 [void][IO.Directory]::CreateDirectory($env:TEMP)
 
+# Let LINK discard unreferenced data from libssh2 and zlib in release builds.
+if ($args -contains '--release') {
+    $env:CFLAGS_x86_64_pc_windows_msvc = "/Gw /Zc:inline $env:CFLAGS_x86_64_pc_windows_msvc".Trim()
+}
+
 $rustup = Get-Command rustup.exe -ErrorAction SilentlyContinue
 if ($rustup) {
     $rustupExe = $rustup.Source

@@ -11,6 +11,8 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 .\target\release\sftpier.exe
 ```
 
+发布构建使用 Windows 10 及以上系统自带的 UCRT，静态链接 VCRuntime。执行 `pwsh -NoProfile -File scripts/package.ps1` 可同时生成原生版和单文件压缩版 `target\dist\sftpier.exe`。首次打包从 UPX 官方 GitHub 发布页下载固定版本到 `.work` 并校验 SHA-256，后续复用本地工具。压缩版启动时在内存中解压。脚本检查压缩完整性和 1,000,000 字节上限后才替换发布文件。
+
 应用在 `sftpier.exe` 同目录的 `SftPier-data` 保存档案和编辑缓存。DPAPI 加密的密码可由原 Windows 用户在原系统上解密。首次连接自动保存主机密钥指纹。指纹变化时连接中止。
 
 ## 操作
@@ -44,4 +46,4 @@ pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort
 
 测试服务可追加 `--tar ok` 或 `--tar fail` 模拟流式传输成功或中途失败，运行测试前将 `$env:SFTPIER_FIXTURE_TAR` 分别设为 `ok` 或 `fail`。默认关闭 tar 模拟，对应 `off`。
 
-截图和可见控件坐标位于 `.verify`。阶段标签 `stage-1` 到 `stage-13` 可重现各里程碑。需要回滚单个阶段时，可在当前分支用 `git revert <commit>` 保留历史。
+截图和可见控件坐标位于 `.verify`。阶段标签 `stage-1` 到 `stage-14` 可重现各里程碑。需要回滚单个阶段时，可在当前分支用 `git revert <commit>` 保留历史。
