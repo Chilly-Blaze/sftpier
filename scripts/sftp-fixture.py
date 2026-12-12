@@ -4,7 +4,9 @@ import base64
 import errno
 import os
 from pathlib import Path
+import shlex
 import socket
+import tarfile
 import threading
 import time
 
@@ -12,11 +14,51 @@ import paramiko
 
 
 class Login(paramiko.ServerInterface):
-    def __init__(self, monitor):
-        self.monitor = monitor
+    def __init__(self, root, options):
+        self.root = root
+        self.tar = options.tar
+        self.monitor = options.monitor
         self.samples = 0
 
+    def archive(self, channel, command):
+        # Parse only the client's two fixed forms. Never run a shell in the fixture.
+        files = Files(self, self.root)
+        status = 1
+        try:
+            args = shlex.split(command.decode("utf-8"))[1:]
+            if args[:3] == ["-xf", "-", "-C"] and len(args) == 4:
+                stage = files.local(args[3])
+                if not (stage.name.startswith(".sftpier-") and stage.name.endswith(".partial")):
+                    return
+                with channel.makefile("rb") as stream, tarfile.open(fileobj=stream, mode="r|") as tar:
+                    for member in tar:
+                        if not (member.isfile() or member.isdir()):
+                            return
+                        tar.extract(member, stage, filter="data")
+                        if self.tar == "fail":
+                            return
+                    stream.read()
+            elif (args[:4] == ["--format=ustar", "-cf", "-", "-C"] and len(args) == 7
+                  and args[5] == "--" and Path(args[6]).name == args[6]):
+                src = files.local(args[4] + "/" + args[6])
+                with channel.makefile("wb") as stream, tarfile.open(
+                        fileobj=stream, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
+                    tar.add(src, arcname=args[6])
+            else:
+                return
+            status = int(self.tar == "fail")
+        except (OSError, EOFError, ValueError, tarfile.TarError):
+            pass
+        finally:
+            if not channel.closed:
+                channel.send_exit_status(status)
+                channel.shutdown_write()
+                channel.close()
+
     def check_channel_exec_request(self, channel, command):
+        if self.tar and command.startswith((b"tar ", b"tar.exe ")):
+            threading.Thread(target=self.archive, args=(channel, command), daemon=True).start()
+            return True
         if not self.monitor:
             return False
         if command.startswith(b"printf 'sftpier-monitor-v1\\n'"):
@@ -128,7 +170,7 @@ for name in ("list_folder", "stat", "lstat", "open", "mkdir", "rmdir", "remove",
     setattr(Files, name, sftp_status(getattr(Files, name)))
 
 
-def serve(sock, key, root, monitor):
+def serve(sock, key, root, options):
     # Paramiko only implements server-side group exchange when a moduli file exists.
     with paramiko.Transport(sock, disabled_algorithms={"kex": [
         "diffie-hellman-group-exchange-sha256", "diffie-hellman-group-exchange-sha1",
@@ -136,7 +178,7 @@ def serve(sock, key, root, monitor):
         transport.add_server_key(key)
         transport.set_subsystem_handler("sftp", paramiko.SFTPServer, Files, root)
         try:
-            transport.start_server(server=Login(monitor))
+            transport.start_server(server=Login(root, options))
             while transport.is_active():
                 time.sleep(0.2)
         except (EOFError, OSError, paramiko.SSHException):
@@ -147,6 +189,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base", type=Path)
     parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
+    parser.add_argument("--tar", choices=["ok", "fail"], help="simulate tar streaming or partial failure")
     options = parser.parse_args()
     root = (options.base / "remote").resolve()
     (root / "项目").mkdir(parents=True, exist_ok=True)
@@ -164,7 +207,7 @@ def main():
         (options.base / "port").write_text(str(listener.getsockname()[1]), encoding="ascii")
         while True:
             sock, _ = listener.accept()
-            threading.Thread(target=serve, args=(sock, key, root, options.monitor), daemon=True).start()
+            threading.Thread(target=serve, args=(sock, key, root, options), daemon=True).start()
 
 
 if __name__ == "__main__":

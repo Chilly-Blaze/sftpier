@@ -315,7 +315,7 @@ fn supported(name: &str) -> bool {
         })
 }
 
-fn unique_id() -> String {
+pub(crate) fn unique_id() -> String {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

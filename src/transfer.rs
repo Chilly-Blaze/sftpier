@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+mod archive;
+
 pub type Stop = Arc<AtomicBool>;
 
 pub enum Transfer {
@@ -83,7 +85,7 @@ enum Created {
 }
 
 pub fn run(
-    remote: &Remote,
+    remote: &mut Remote,
     transfer: Transfer,
     stop: &Stop,
     mut report: impl FnMut(Progress),
@@ -97,6 +99,7 @@ pub fn run(
     };
     report(progress.clone());
     let mut plan = Vec::new();
+    let mut ends = Vec::new();
     match transfer {
         Transfer::Upload { paths, target } => {
             for local in paths {
@@ -107,6 +110,7 @@ pub fn run(
                     .ok_or_else(|| failure(format!("无法上传此名称：{}", local.display())))?;
                 let dest = join(&target, leaf);
                 plan_upload(local, dest, &mut plan, stop, 0)?;
+                ends.push(plan.len());
             }
         }
         Transfer::Download {
@@ -125,7 +129,9 @@ pub fn run(
                     &mut plan,
                     stop,
                     0,
+                    None,
                 )?;
+                ends.push(plan.len());
             }
         }
     }
@@ -134,89 +140,99 @@ pub fn run(
     let mut created = Vec::new();
     let result = (|| {
         let mut last = Instant::now() - Duration::from_secs(1);
-        for item in &plan {
+        let mut start = 0;
+        for end in ends {
+            let group = &plan[start..end];
+            start = end;
             check_stop(stop)?;
-            progress.item = item.name();
-            report(progress.clone());
-            check_stop(stop)?;
-            match item {
-                Item::Upload {
-                    local,
-                    remote: path,
-                    meta,
-                } => {
-                    if meta.is_dir() {
-                        remote.sftp.mkdir(Path::new(path), 0o700)?;
-                        created.push(Created::Remote(path.clone(), true));
-                    } else {
-                        let mut input = File::open(local)?;
-                        let mut output = remote.exclusive(path, 0o600)?;
-                        created.push(Created::Remote(path.clone(), false));
-                        stream(&mut input, &mut output, stop, &mut |bytes| {
-                            update(bytes, &mut progress, &mut last, &mut report);
-                        })?;
-                        output.close()?;
+            if archive::try_stream(remote, group, stop, &mut progress, &mut report)? {
+                for item in group {
+                    created.push(match item {
+                        Item::Upload { remote, .. } => Created::Remote(remote.clone(), item.dir()),
+                        Item::Download { local, .. } => Created::Local(local.clone(), item.dir()),
+                    });
+                }
+                continue;
+            }
+            for item in group {
+                check_stop(stop)?;
+                progress.item = item.name();
+                if progress.done == 0 {
+                    report(progress.clone());
+                }
+                check_stop(stop)?;
+                match item {
+                    Item::Upload {
+                        local,
+                        remote: path,
+                        meta,
+                    } => {
+                        if meta.is_dir() {
+                            remote.sftp.mkdir(Path::new(path), 0o700)?;
+                            created.push(Created::Remote(path.clone(), true));
+                        } else {
+                            let mut input = File::open(local)?;
+                            let mut output = remote.exclusive(path, 0o600)?;
+                            created.push(Created::Remote(path.clone(), false));
+                            stream(&mut input, &mut output, stop, &mut |bytes| {
+                                update(bytes, &mut progress, &mut last, &mut report);
+                            })?;
+                            output.close()?;
+                        }
+                    }
+                    Item::Download {
+                        remote: path,
+                        local,
+                        stat,
+                    } => {
+                        if stat.is_dir() {
+                            fs::create_dir(local)?;
+                            created.push(Created::Local(local.clone(), true));
+                        } else {
+                            let mut input = remote.sftp.open(Path::new(path))?;
+                            let mut output = OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(local)?;
+                            created.push(Created::Local(local.clone(), false));
+                            stream(&mut input, &mut output, stop, &mut |bytes| {
+                                update(bytes, &mut progress, &mut last, &mut report);
+                            })?;
+                            output.sync_all()?;
+                        }
                     }
                 }
-                Item::Download {
-                    remote: path,
-                    local,
-                    stat,
-                } => {
-                    if stat.is_dir() {
-                        fs::create_dir(local)?;
-                        created.push(Created::Local(local.clone(), true));
-                    } else {
-                        let mut input = remote.sftp.open(Path::new(path))?;
-                        let mut output = OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(local)?;
-                        created.push(Created::Local(local.clone(), false));
-                        stream(&mut input, &mut output, stop, &mut |bytes| {
-                            update(bytes, &mut progress, &mut last, &mut report);
-                        })?;
-                        output.sync_all()?;
-                    }
+                progress.done += 1;
+                if last.elapsed() >= Duration::from_millis(50) {
+                    report(progress.clone());
+                    last = Instant::now();
                 }
             }
-            progress.done += 1;
-            report(progress.clone());
+            check_stop(stop)?;
+            // Children can change directory timestamps. Apply attributes after all children are complete.
+            for item in group.iter().rev() {
+                check_stop(stop)?;
+                match item {
+                    Item::Upload {
+                        remote: path, meta, ..
+                    } => {
+                        remote.sftp.setstat(
+                            Path::new(path),
+                            FileStat {
+                                size: None,
+                                uid: None,
+                                gid: None,
+                                perm: Some(mode(meta)),
+                                atime: timestamp(meta.accessed()),
+                                mtime: timestamp(meta.modified()),
+                            },
+                        )?;
+                    }
+                    Item::Download { local, stat, .. } => set_windows_attributes(local, stat)?,
+                }
+            }
         }
         check_stop(stop)?;
-        // Children can change directory timestamps. Apply attributes after all children are complete.
-        for item in plan.iter().rev() {
-            match item {
-                Item::Upload {
-                    remote: path, meta, ..
-                } => {
-                    let timestamp = |time: io::Result<_>| {
-                        time.ok()
-                            .and_then(|t: std::time::SystemTime| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                    };
-                    let perm = if meta.is_dir() {
-                        0o755
-                    } else if meta.permissions().readonly() {
-                        0o444
-                    } else {
-                        0o644
-                    };
-                    remote.sftp.setstat(
-                        Path::new(path),
-                        FileStat {
-                            size: None,
-                            uid: None,
-                            gid: None,
-                            perm: Some(perm),
-                            atime: timestamp(meta.accessed()),
-                            mtime: timestamp(meta.modified()),
-                        },
-                    )?;
-                }
-                Item::Download { local, stat, .. } => set_windows_attributes(local, stat)?,
-            }
-        }
         Ok(plan.len())
     })();
     if let Err(error) = result {
@@ -246,6 +262,23 @@ pub fn run(
     }
     report(progress);
     result
+}
+
+fn timestamp(time: io::Result<std::time::SystemTime>) -> Option<u64> {
+    time.ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn mode(meta: &fs::Metadata) -> u32 {
+    if meta.is_dir() {
+        0o755
+    } else if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    }
 }
 
 fn update(n: u64, progress: &mut Progress, last: &mut Instant, report: &mut impl FnMut(Progress)) {
@@ -298,12 +331,17 @@ fn plan_download(
     plan: &mut Vec<Item>,
     stop: &Stop,
     depth: usize,
+    listed: Option<FileStat>,
 ) -> Result<()> {
     check_depth(stop, depth)?;
     if local.try_exists()? {
         return Err(failure(format!("本地名称已存在：{}", local.display())));
     }
-    let stat = remote.sftp.lstat(Path::new(&source))?;
+    // READDIR usually includes type, size and times. Avoid one extra RTT per file.
+    let stat = match listed {
+        Some(stat) if stat.perm.is_some() && stat.size.is_some() && stat.mtime.is_some() => stat,
+        _ => remote.sftp.lstat(Path::new(&source))?,
+    };
     if !(stat.is_dir() || stat.is_file()) {
         return Err(failure(format!("无法下载链接或特殊文件：{source}")));
     }
@@ -326,6 +364,7 @@ fn plan_download(
                 plan,
                 stop,
                 depth + 1,
+                Some(entry.stat),
             )?;
         }
     }
@@ -457,6 +496,92 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires project-local loopback SFTP fixture"]
+    fn large_directory_streaming_or_sftp_fallback() {
+        let port = std::env::var("SFTPIER_FIXTURE_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let fast = std::env::var("SFTPIER_FIXTURE_TAR").as_deref() == Ok("ok");
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(crate::editor::unique_id());
+        let name = format!("test '项目 {}", crate::editor::unique_id());
+        let source = base.join(&name);
+        let dest = base.join("download");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::create_dir_all(source.join("empty")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        for i in 0..40 {
+            fs::write(
+                source.join(format!("nested/{i}.txt")),
+                vec![i as u8; i * 511],
+            )
+            .unwrap();
+        }
+        let profile = crate::config::Profile::new(
+            "test".into(),
+            "127.0.0.1".into(),
+            port,
+            "fixture".into(),
+            "/".into(),
+            zeroize::Zeroizing::new("loopback-fixture".into()),
+            None,
+        )
+        .unwrap();
+        let mut remote = Remote::connect(&profile, &base).unwrap();
+        let stop = Stop::default();
+        let mut last = None;
+        let upload = || Transfer::Upload {
+            paths: vec![source.clone()],
+            target: "/".into(),
+        };
+        let cancel = Stop::default();
+        let error = run(&mut remote, upload(), &cancel, |p| {
+            if p.bytes > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("取消"), "{error}");
+        assert!(!remote.exists(&join("/", &name)).unwrap());
+        assert_eq!(
+            run(&mut remote, upload(), &stop, |p| last = Some(p)).unwrap(),
+            43
+        );
+        assert_eq!(last.as_ref().unwrap().item.starts_with("打包传输"), fast);
+        assert!(run(&mut remote, upload(), &stop, |_| {}).is_err());
+        let entries = remote
+            .entries("/")
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|e| e.name == name)
+            .collect();
+        let download = Transfer::Download {
+            entries,
+            source: "/".into(),
+            target: dest.clone(),
+        };
+        assert_eq!(
+            run(&mut remote, download, &stop, |p| last = Some(p)).unwrap(),
+            43
+        );
+        let last = last.unwrap();
+        assert_eq!(last.item.starts_with("打包传输"), fast);
+        assert_eq!(last.bytes, 780 * 511);
+        assert!(dest.join(&name).join("empty").is_dir());
+        for i in 0..40 {
+            assert_eq!(
+                fs::read(dest.join(&name).join(format!("nested/{i}.txt"))).unwrap(),
+                vec![i as u8; i * 511]
+            );
+        }
+        remote.delete_tree(&join("/", &name), 0).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn windows_names_cannot_escape_download_target() {

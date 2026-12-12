@@ -177,7 +177,7 @@ impl Remote {
         )?)
     }
 
-    fn exists(&self, path: &str) -> Result<bool> {
+    pub(crate) fn exists(&self, path: &str) -> Result<bool> {
         match self.sftp.lstat(Path::new(path)) {
             Ok(_) => Ok(true),
             Err(e) if matches!(e.code(), ErrorCode::SFTP(2 | 10)) => Ok(false),
@@ -251,7 +251,7 @@ impl Remote {
         }
     }
 
-    fn delete_tree(&self, path: &str, depth: u32) -> Result<()> {
+    pub(crate) fn delete_tree(&self, path: &str, depth: u32) -> Result<()> {
         if depth > 256 {
             return Err(failure("目录嵌套超过 256 层。"));
         }
@@ -639,7 +639,7 @@ impl Worker {
                         current,
                         transfer,
                         stop,
-                    } => match transfer::run(&remote, transfer, &stop, |progress| {
+                    } => match transfer::run(&mut remote, transfer, &stop, |progress| {
                         let _ = outbox.send(Event::Progress(progress));
                     }) {
                         Ok(count) => Event::Transferred {
@@ -840,7 +840,7 @@ mod tests {
         let mut last = None;
         assert_eq!(
             transfer::run(
-                &remote,
+                &mut remote,
                 Transfer::Upload {
                     paths: vec![send, separate],
                     target: remote_target.into()
@@ -865,7 +865,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             transfer::run(
-                &remote,
+                &mut remote,
                 Transfer::Download {
                     entries: entries.clone(),
                     source: remote_target.into(),
@@ -884,7 +884,7 @@ mod tests {
         assert_eq!(fs::read(save.join(&separate_name)).unwrap(), b"second file");
         assert!(
             transfer::run(
-                &remote,
+                &mut remote,
                 Transfer::Download {
                     entries,
                     source: remote_target.into(),
@@ -920,7 +920,7 @@ mod tests {
             .collect();
         let cancel = Stop::default();
         let cancelled = transfer::run(
-            &remote,
+            &mut remote,
             Transfer::Download {
                 entries,
                 source: "/".into(),
