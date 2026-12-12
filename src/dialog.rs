@@ -10,7 +10,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     UI::{
-        Controls::{EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT, EM_SETSEL},
+        Controls::{DRAWITEMSTRUCT, EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT, EM_SETSEL},
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
     },
@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 const ACCEPT: usize = 1;
 const CANCEL: usize = 2;
 const PLATFORM: usize = 3;
+const OVERWRITE: usize = 4;
 const CLASS: &str = "SftPier.Form";
 
 type Validate<'a> = dyn Fn(&[HWND], Option<Platform>) -> io::Result<()> + 'a;
@@ -29,7 +30,8 @@ struct Form<'a> {
     edits: Vec<HWND>,
     validate: &'a Validate<'a>,
     platform: Option<Platform>,
-    accepted: bool,
+    conflict: Option<(&'a str, bool)>,
+    choice: usize,
     font: HFONT,
     brush: HBRUSH,
 }
@@ -72,6 +74,7 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
         },
         fields,
         Some(platform),
+        None,
         &|controls, platform| {
             let port = text(controls[2]).trim().parse().map_err(|_| {
                 io::Error::new(
@@ -112,6 +115,7 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
         title,
         vec![("名称", value.to_owned(), false)],
         None,
+        None,
         &|controls, _| {
             let name = text(controls[0]);
             crate::remote::require_leaf(&name)
@@ -123,32 +127,61 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
     result.into_inner()
 }
 
+pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> remote::Command {
+    let result = std::cell::RefCell::new(None);
+    let choice = form(
+        owner,
+        "远端文件已更改",
+        vec![("另存名称", remote::copy_name(name, false, 1), false)],
+        None,
+        Some((name, overwrite)),
+        &|controls, _| {
+            let new_name = text(controls[0]);
+            remote::require_leaf(&new_name).map_err(io::Error::other)?;
+            if new_name == name {
+                return Err(io::Error::other("请输入与原文件不同的名称。"));
+            }
+            result.replace(Some(new_name));
+            Ok(())
+        },
+    );
+    match choice {
+        ACCEPT => remote::Command::ResolveEdit(result.into_inner()),
+        OVERWRITE => remote::Command::ResolveEdit(None),
+        _ => remote::Command::KeepEdit,
+    }
+}
+
 unsafe fn form(
     owner: HWND,
     title: &str,
     fields: Vec<(&str, String, bool)>,
     platform: Option<Platform>,
+    conflict: Option<(&str, bool)>,
     validate: &Validate<'_>,
-) -> bool {
+) -> usize {
     let mut form = Form {
         fields,
         edits: Vec::new(),
         validate,
         platform,
-        accepted: false,
+        conflict,
+        choice: CANCEL,
         font: null_mut(),
         brush: CreateSolidBrush(CANVAS),
     };
     let s = |n| scale(owner, n);
     let width = s(510);
-    let height = s(112 + 42 * (form.fields.len() as i32 + i32::from(platform.is_some())));
+    let height = s(112
+        + i32::from(conflict.is_some()) * 74
+        + 42 * (form.fields.len() as i32 + i32::from(platform.is_some())));
     let mut owner_rect = RECT::default();
     GetWindowRect(owner, &mut owner_rect);
     let hwnd = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         wide(CLASS).as_ptr(),
         wide(title).as_ptr(),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
         (owner_rect.left + owner_rect.right - width) / 2,
         (owner_rect.top + owner_rect.bottom - height) / 2,
         width,
@@ -208,7 +241,7 @@ unsafe fn form(
     }
     DeleteObject(form.font);
     DeleteObject(form.brush);
-    form.accepted
+    form.choice
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -225,6 +258,22 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 form.font = font(hwnd, 16, FW_NORMAL as i32);
                 let s = |n| scale(hwnd, n);
                 let mut y = 18;
+                if let Some((name, _)) = form.conflict {
+                    let file = child(hwnd, "STATIC", name, WS_VISIBLE | 0x4080, 0, 0);
+                    let hint = child(
+                        hwnd,
+                        "STATIC",
+                        "自动回传已暂停。另存为会在远端同一目录创建副本。",
+                        WS_VISIBLE,
+                        0,
+                        0,
+                    );
+                    for (index, control) in [file, hint].into_iter().enumerate() {
+                        set_font(control, form.font);
+                        MoveWindow(control, s(18), s(y + 29 * index as i32), s(460), s(26), 0);
+                    }
+                    y += 74;
+                }
                 if let Some(platform) = form.platform {
                     let caption = child(hwnd, "STATIC", "主机系统", WS_VISIBLE | 0x0200, 0, 0);
                     set_font(caption, form.font);
@@ -273,10 +322,22 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     y += 42;
                 }
                 let y = s(y + 6);
-                for (id, x, title, style) in [
-                    (ACCEPT, 274, "保存", BS_DEFPUSHBUTTON),
-                    (CANCEL, 378, "取消", BS_PUSHBUTTON),
-                ] {
+                let buttons = if let Some((_, overwrite)) = form.conflict {
+                    let mut buttons = vec![
+                        (ACCEPT, 274, "另存为", BS_OWNERDRAW),
+                        (CANCEL, 378, "保留本地", BS_OWNERDRAW),
+                    ];
+                    if overwrite {
+                        buttons.push((OVERWRITE, 18, "覆盖远端", BS_OWNERDRAW));
+                    }
+                    buttons
+                } else {
+                    vec![
+                        (ACCEPT, 274, "保存", BS_DEFPUSHBUTTON),
+                        (CANCEL, 378, "取消", BS_PUSHBUTTON),
+                    ]
+                };
+                for (id, x, title, style) in buttons {
                     let button = child(
                         hwnd,
                         "BUTTON",
@@ -288,6 +349,18 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     set_font(button, form.font);
                     MoveWindow(button, s(x), y, s(92), s(33), 0);
                 }
+                return 0;
+            }
+            WM_DRAWITEM if lp != 0 && (*data).conflict.is_some() => {
+                let item = &*(lp as *const DRAWITEMSTRUCT);
+                draw_button(item, item.CtlID as usize == ACCEPT);
+                return 1;
+            }
+            WM_COMMAND
+                if wp & 0xffff == OVERWRITE && matches!((*data).conflict, Some((_, true))) =>
+            {
+                (*data).choice = OVERWRITE;
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
             WM_COMMAND if wp & 0xffff == PLATFORM && wp >> 16 == CBN_SELCHANGE as usize => {
@@ -312,7 +385,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_COMMAND if wp & 0xffff == ACCEPT => {
                 match ((*data).validate)(&(*data).edits, (*data).platform) {
                     Ok(()) => {
-                        (*data).accepted = true;
+                        (*data).choice = ACCEPT;
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
                     Err(e) => error(hwnd, &e.to_string()),

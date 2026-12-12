@@ -40,7 +40,62 @@ struct Recovery {
     name: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    mtime: Option<u64>,
+    size: Option<u64>,
+}
+
+impl From<&ssh2::FileStat> for Stamp {
+    fn from(stat: &ssh2::FileStat) -> Self {
+        Self {
+            mtime: stat.mtime,
+            size: stat.size,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    File(Stamp, Hash),
+    Missing,
+    Other,
+}
+
+fn inspect(remote: &Remote, path: &str) -> Result<Option<ssh2::FileStat>> {
+    match remote.sftp.lstat(Path::new(path)) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(e) if matches!(e.code(), ssh2::ErrorCode::SFTP(2 | 10)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn version(remote: &Remote, path: &str, stat: Option<&ssh2::FileStat>) -> Result<Version> {
+    match stat {
+        None => Ok(Version::Missing),
+        Some(s) if s.is_file() => Ok(Version::File(
+            s.into(),
+            digest(remote.sftp.open(Path::new(path))?)?,
+        )),
+        Some(_) => Ok(Version::Other),
+    }
+}
+
+enum Publication {
+    Saved(Stamp, Option<Recovery>),
+    Conflict(Version),
+}
+
+enum Save {
+    Automatic,
+    Pending(Version),
+    Overwrite(Version),
+    As(String),
+}
+
 pub struct Editing {
+    stamp: Stamp,
+    save: Save,
     recovery: Recovery,
     folder: PathBuf,
     file: PathBuf,
@@ -61,6 +116,7 @@ pub struct Editing {
 pub enum Update {
     Waiting,
     Saved(String),
+    Conflict(String, bool),
     Failed(String),
     Finished(String),
 }
@@ -82,7 +138,8 @@ impl Editing {
                 "请使用“下载所选”打开此类型。直接打开支持常见文档、文本和图像。",
             ));
         }
-        if !remote.sftp.lstat(Path::new(&path))?.is_file() {
+        let original_stat = remote.sftp.lstat(Path::new(&path))?;
+        if !original_stat.is_file() {
             return Err(failure("只能打开普通文件。"));
         }
         let base = base.join("edits");
@@ -119,6 +176,8 @@ impl Editing {
             let process = opener(&file)?;
             let now = Instant::now();
             Ok(Self {
+                stamp: Stamp::from(&original_stat),
+                save: Save::Automatic,
                 recovery,
                 folder: folder.clone(),
                 file,
@@ -150,6 +209,20 @@ impl Editing {
         self.finish = true;
     }
 
+    pub fn resolve(&mut self, new_name: Option<String>) {
+        if let Save::Pending(version) = self.save {
+            self.save = match new_name {
+                Some(name) => Save::As(name),
+                None => Save::Overwrite(version),
+            };
+        }
+    }
+
+    fn conflict(&mut self, observed: Version) -> Update {
+        self.save = Save::Pending(observed);
+        Update::Conflict(self.recovery.name.clone(), observed != Version::Other)
+    }
+
     pub fn poll(&mut self, remote: &mut Remote) -> Update {
         match self.step(remote) {
             Ok(update) => update,
@@ -167,7 +240,7 @@ impl Editing {
 
     fn step(&mut self, remote: &mut Remote) -> Result<Update> {
         let now = Instant::now();
-        if now < self.retry_at {
+        if now < self.retry_at || matches!(self.save, Save::Pending(_)) {
             return Ok(Update::Waiting);
         }
 
@@ -197,12 +270,17 @@ impl Editing {
                 return Ok(Update::Waiting);
             }
             remote.ensure_connected()?;
-            self.upload(remote, current)?;
+            let outcome = self.upload(remote, current)?;
+            if let Update::Conflict(..) = outcome {
+                return Ok(outcome);
+            }
+            self.save = Save::Automatic;
             self.last = current;
             self.candidate = None;
             self.last_error.clear();
-            return Ok(Update::Saved(self.recovery.name.clone()));
+            return Ok(outcome);
         }
+        self.save = Save::Automatic;
         self.last = current;
         self.candidate = None;
 
@@ -227,16 +305,35 @@ impl Editing {
         Ok(Update::Finished(self.recovery.name.clone()))
     }
 
-    fn upload(&mut self, remote: &Remote, current: Revision) -> Result<()> {
-        let mut local = File::open(&self.file)?;
-        let temp = join(
-            parent(&self.recovery.remote, remote.platform),
-            &format!(".sftpier-{}.pending", unique_id()),
-        );
-        let stat = remote.sftp.lstat(Path::new(&self.recovery.remote))?;
-        if !stat.is_file() {
-            return Err(failure("服务器上的原文件已被替换。"));
+    fn upload(&mut self, remote: &Remote, current: Revision) -> Result<Update> {
+        let source = &self.recovery.remote;
+        let directory = parent(source, remote.platform);
+        let stat = inspect(remote, source)?;
+        let expected = match &self.save {
+            Save::Automatic => Version::File(self.stamp, self.last.hash),
+            Save::Overwrite(approved) => *approved,
+            Save::As(name) => {
+                crate::remote::require_leaf(name)?;
+                if remote.exists(&join(directory, name))? {
+                    self.save = Save::Automatic;
+                    return Err(failure("另存名称已存在，请选择其他名称。"));
+                }
+                Version::Missing
+            }
+            Save::Pending(_) => unreachable!(),
+        };
+        if !matches!(self.save, Save::As(_)) {
+            let same = match (expected, stat.as_ref()) {
+                (Version::File(stamp, _), Some(s)) => s.is_file() && stamp == s.into(),
+                (Version::Missing, None) => true,
+                _ => false,
+            };
+            if !same {
+                return Ok(self.conflict(version(remote, source, stat.as_ref())?));
+            }
         }
+        let mut local = File::open(&self.file)?;
+        let temp = join(directory, &format!(".sftpier-{}.pending", unique_id()));
         let output = remote.exclusive(&temp, 0o600)?;
         let result = (|| {
             let mut output = output;
@@ -254,32 +351,73 @@ impl Editing {
             if Hash::from(hash.finalize()) != current.hash {
                 return Err(failure("文件仍在保存，稍后重试。"));
             }
-            let source = &self.recovery.remote;
-            if digest(remote.sftp.open(Path::new(source))?)? != self.last.hash {
-                return Err(failure("远端内容已修改，保留本地副本以免覆盖。"));
-            }
             remote.sftp.setstat(
                 Path::new(&temp),
                 ssh2::FileStat {
                     size: None,
                     uid: None,
                     gid: None,
-                    perm: stat.perm.map(|mode| mode & 0o777),
+                    perm: stat
+                        .as_ref()
+                        .filter(|s| s.is_file())
+                        .and_then(|s| s.perm)
+                        .map(|mode| mode & 0o777),
                     atime: None,
                     mtime: None,
                 },
             )?;
-            atomic_replace(&remote.session, &temp, source)
+            let stamp = Stamp::from(&remote.sftp.lstat(Path::new(&temp))?);
+            if let Save::As(name) = &self.save {
+                let dest = join(directory, name);
+                publish_new(remote, &temp, &dest)?;
+                return Ok(Publication::Saved(
+                    stamp,
+                    Some(Recovery {
+                        remote: dest,
+                        name: name.clone(),
+                    }),
+                ));
+            }
+            // Recheck immediately before publication, including same-second, same-size edits.
+            let observed = version(remote, source, inspect(remote, source)?.as_ref())?;
+            if observed != expected {
+                return Ok(Publication::Conflict(observed));
+            }
+            if observed == Version::Missing {
+                publish_new(remote, &temp, source)?;
+            } else {
+                atomic_replace(&remote.session, &temp, source)?;
+            }
+            Ok(Publication::Saved(stamp, None))
         })();
-        if result.is_err() {
+        if !matches!(result, Ok(Publication::Saved(..))) {
             let _ = remote.sftp.unlink(Path::new(&temp));
         }
-        result
+        let (stamp, recovery) = match result? {
+            Publication::Conflict(observed) => return Ok(self.conflict(observed)),
+            Publication::Saved(stamp, recovery) => (stamp, recovery),
+        };
+        self.stamp = stamp;
+        if let Some(recovery) = recovery {
+            self.recovery = recovery;
+            self.save = Save::Automatic;
+            crate::config::atomic_json(&self.folder.join("recovery.json"), &self.recovery)?;
+        }
+        Ok(Update::Saved(self.recovery.name.clone()))
     }
 
     fn clean(&self) -> io::Result<()> {
         fs::remove_dir_all(&self.folder)
     }
+}
+
+fn publish_new(remote: &Remote, temp: &str, target: &str) -> Result<()> {
+    remote.sftp.rename(
+        Path::new(temp),
+        Path::new(target),
+        Some(ssh2::RenameFlags::empty()),
+    )?;
+    Ok(())
 }
 
 fn supported(name: &str) -> bool {
@@ -552,12 +690,62 @@ mod tests {
         fs::write(&conflict.file, b"local").unwrap();
         assert!(matches!(conflict.poll(&mut remote), Update::Waiting));
         conflict.candidate.as_mut().unwrap().1 -= SETTLE;
-        assert!(matches!(conflict.poll(&mut remote), Update::Failed(_)));
+        assert!(matches!(
+            conflict.poll(&mut remote),
+            Update::Conflict(_, true)
+        ));
+        assert!(matches!(conflict.poll(&mut remote), Update::Waiting));
         assert_eq!(fs::read(&conflict.file).unwrap(), b"local");
         assert_eq!(
             digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
             Hash::from(Sha256::digest(b"outside"))
         );
+        // A second writer changing the file while the dialog is open needs new consent.
+        let mut outside = remote.sftp.create(Path::new(&target)).unwrap();
+        outside.write_all(b"OUTSIDE").unwrap();
+        outside.close().unwrap();
+        conflict.resolve(None);
+        assert!(matches!(
+            conflict.poll(&mut remote),
+            Update::Conflict(_, true)
+        ));
+        conflict.resolve(None);
+        assert!(matches!(conflict.poll(&mut remote), Update::Saved(_)));
+        let mut stamp = remote.sftp.lstat(Path::new(&target)).unwrap();
+        stamp.mtime = stamp.mtime.map(|t| t - 60);
+        stamp.size = None;
+        stamp.perm = None;
+        stamp.uid = None;
+        stamp.gid = None;
+        remote.sftp.setstat(Path::new(&target), stamp).unwrap();
+        fs::write(&conflict.file, b"new version").unwrap();
+        assert!(matches!(conflict.poll(&mut remote), Update::Waiting));
+        conflict.candidate.as_mut().unwrap().1 -= SETTLE;
+        assert!(matches!(
+            conflict.poll(&mut remote),
+            Update::Conflict(_, true)
+        ));
+        let copy = format!("copy-{}.txt", std::process::id());
+        conflict.resolve(Some(copy.clone()));
+        assert!(matches!(conflict.poll(&mut remote), Update::Saved(n) if n == copy));
+        assert_eq!(
+            digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
+            Hash::from(Sha256::digest(b"local"))
+        );
+        assert_eq!(
+            digest(
+                remote
+                    .sftp
+                    .open(Path::new(&conflict.recovery.remote))
+                    .unwrap()
+            )
+            .unwrap(),
+            Hash::from(Sha256::digest(b"new version"))
+        );
+        remote
+            .sftp
+            .unlink(Path::new(&conflict.recovery.remote))
+            .unwrap();
         remote.sftp.unlink(Path::new(&target)).unwrap();
         fs::remove_dir_all(base).unwrap();
     }

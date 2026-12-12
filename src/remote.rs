@@ -464,7 +464,7 @@ pub fn require_leaf(name: &str) -> Result<()> {
     }
 }
 
-fn copy_name(name: &str, directory: bool, index: u32) -> String {
+pub(crate) fn copy_name(name: &str, directory: bool, index: u32) -> String {
     let (stem, ext) = if directory {
         (name, "")
     } else {
@@ -494,6 +494,7 @@ pub enum Command {
         name: String,
     },
     FinishEdit,
+    ResolveEdit(Option<String>),
     KeepEdit,
     Mutate {
         directory: String,
@@ -519,6 +520,7 @@ pub enum Event {
     EditSaved(String),
     EditFinished(String),
     EditFailed(String),
+    EditConflict(String, bool),
     EditKept(String),
     Transferred {
         count: usize,
@@ -573,6 +575,9 @@ impl Worker {
                     let event = match edit.poll(&mut remote) {
                         Update::Waiting => None,
                         Update::Saved(name) => Some(Event::EditSaved(name)),
+                        Update::Conflict(name, overwrite) => {
+                            Some(Event::EditConflict(name, overwrite))
+                        }
                         Update::Failed(message) => Some(Event::EditFailed(message)),
                         Update::Finished(name) => {
                             editing = None;
@@ -594,8 +599,10 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 };
-                if !matches!(command, Command::KeepEdit | Command::FinishEdit)
-                    && let Err(e) = remote.ensure_connected()
+                if !matches!(
+                    command,
+                    Command::KeepEdit | Command::FinishEdit | Command::ResolveEdit(_)
+                ) && let Err(e) = remote.ensure_connected()
                 {
                     if outbox
                         .send(Event::Failed(format!("重新连接失败：{e}")))
@@ -618,6 +625,12 @@ impl Worker {
                             }
                             Err(e) => Event::Failed(format!("打开失败：{e}")),
                         }
+                    }
+                    Command::ResolveEdit(name) => {
+                        if let Some(edit) = &mut editing {
+                            edit.resolve(name);
+                        }
+                        continue;
                     }
                     Command::KeepEdit => {
                         let Some(edit) = editing.take() else {

@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','transfers','edit','monitor-linux','monitor-windows','monitor-unavailable')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -90,9 +90,10 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @()
-if ($View -in 'remote','remote-new','transfers','edit' -or $View.StartsWith('monitor-')) {
+if ($View -in 'remote','remote-new','transfers','edit','conflict' -or $View.StartsWith('monitor-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
+    if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
 }
 $process = if ($appArguments.Count) {
     Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
@@ -135,7 +136,7 @@ try {
             throw "Missing expected monitor or SFTP status: $snapshot"
         }
     }
-    if ($View -eq 'edit') {
+    if ($View -in 'edit','conflict') {
         $expected = 'SftPier-verify-edit [SftPier-'
         for ($attempt=0; $attempt -lt 50; $attempt++) {
             $editor = [Capture]::FindEditor($expected)
@@ -146,6 +147,20 @@ try {
             throw 'Windows did not open the fixture in Notepad with an active edit session'
         }
     }
+    if ($View -eq 'conflict') {
+        $fixture = @(Get-ChildItem -Path "$root/.work/fixture-*/port" | Where-Object { (Get-Content $_.FullName) -eq $FixturePort })
+        if ($fixture.Count -ne 1) { throw 'Expected one project-local fixture' }
+        $remote = Get-Item -LiteralPath (Join-Path $fixture[0].DirectoryName 'remote/SftPier-verify-edit.txt')
+        $originalTime = $remote.LastWriteTimeUtc
+        $remote.LastWriteTimeUtc = $originalTime.AddMinutes(-1)
+        $work = Join-Path $root ".work/verify-ui-$FixturePort-$($process.Id)/edits"
+        $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit *.txt')
+        if ($file.Count -ne 1) { throw 'No isolated editor file' }
+        [IO.File]::WriteAllText($file[0].FullName, 'conflict acceptance test')
+        $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+        Start-Sleep -Milliseconds 650
+        if (![Capture]::Tree($handle).Contains('覆盖远端')) { throw 'Missing conflict prompt' }
+    }
     if ($View -eq 'remote-new') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]115, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
@@ -154,7 +169,7 @@ try {
     if ($View -ne 'resized') {
         [void][Capture]::RedrawWindow($handle, [IntPtr]::Zero, [IntPtr]::Zero, 0x581)
     }
-    if ($View.StartsWith('monitor-') -or $View -eq 'transfers') {
+    if ($View.StartsWith('monitor-') -or $View -eq 'transfers' -or $handle -ne $main) {
         Start-Sleep -Milliseconds 350
     }
     [void][Capture]::DwmFlush()
@@ -179,6 +194,16 @@ try {
             Get-Item -LiteralPath "$name.png"
         } finally { $image.Dispose() }
     } finally { $graphics.Dispose(); $full.Dispose() }
+    if ($View -eq 'conflict') {
+        $copy = Join-Path $remote.DirectoryName 'SftPier-verify-edit_copy.txt'
+        if (Test-Path -LiteralPath $copy) { throw 'Test copy already exists' }
+        [void][Capture]::PostMessage($handle, 0x111, [UIntPtr]1, [IntPtr]::Zero)
+        for ($attempt=0; $attempt -lt 60 -and ![Capture]::Tree($main).Contains('已回传'); $attempt++) {
+            Start-Sleep -Milliseconds 100
+        }
+        if ([IO.File]::ReadAllText($copy) -ne 'conflict acceptance test') { throw 'Save as failed' }
+        Remove-Item -LiteralPath $copy
+    }
     if ($View -eq 'edit' -and $VerifyEdit) {
         $work = Join-Path $root ".work/verify-ui-$FixturePort-$($process.Id)/edits"
         $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit *.txt')
@@ -199,6 +224,7 @@ try {
         'Default editor opened and closed, save uploaded, isolated file cleaned'
     }
 } finally {
+    if ($originalTime) { $remote.LastWriteTimeUtc = $originalTime }
     if ($editor -and $editor -ne [IntPtr]::Zero -and [Capture]::IsWindowVisible($editor)) {
         [void][Capture]::PostMessage($editor, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
     }

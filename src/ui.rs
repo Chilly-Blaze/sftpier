@@ -541,6 +541,11 @@ impl App {
             return;
         }
         match &event {
+            Event::EditConflict(name, overwrite) => {
+                let choice = dialog::conflict(hwnd, name, *overwrite);
+                let _ = worker.commands.send(choice);
+                return;
+            }
             Event::EditSaved(name) => {
                 self.edit_failed = false;
                 self.status_color = STATUS_TEXT_SUCCESS;
@@ -673,6 +678,7 @@ impl App {
                 self.selection_changed();
             }
             Event::Progress(_)
+            | Event::EditConflict(..)
             | Event::EditSaved(_)
             | Event::EditFinished(_)
             | Event::EditFailed(_)
