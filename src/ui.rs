@@ -44,7 +44,10 @@ const END_EDIT: u16 = 122;
 const REMOVE: u16 = 123;
 const OPEN_FOLDER: u16 = 124;
 const MONITOR: u16 = 130;
-const MONITOR_HEIGHT: i32 = 86;
+const FIND: u16 = 131;
+const FILTER: u16 = 132;
+const CLOSE_FILTER: u16 = 133;
+const PROGRESS: u16 = 134;
 const SS_OWNERDRAW: u32 = 0x000D;
 const DRAG_OUT: u32 = WM_APP + 4;
 const REMOTE_BUTTONS: [(u16, &str, i32); 4] = [
@@ -65,6 +68,9 @@ struct App {
     list: HWND,
     status: HWND,
     search: HWND,
+    filter: HWND,
+    close_filter: HWND,
+    filtering: bool,
     buttons: Vec<(HWND, i32)>,
     profiles: Profiles,
     filtered: Vec<usize>,
@@ -82,6 +88,7 @@ struct App {
     progress_bar: HWND,
     stop: Option<Stop>,
     shown_progress: u32,
+    completed: Option<std::time::Instant>,
     drag: Option<Option<usize>>,
     dragging_out: bool,
     hovered: Option<usize>,
@@ -105,7 +112,30 @@ impl App {
         column(list, 1, "主机", scale(hwnd, 280));
         column(list, 2, "用户名", scale(hwnd, 140));
         ShowWindow(list, SW_SHOW);
-        let status = child(hwnd, "STATIC", "就绪", WS_VISIBLE | 0x0200, 0, STATUS);
+        // Right aligned, vertically centered, literal text with end ellipsis.
+        let status = child(hwnd, "STATIC", "就绪", WS_VISIBLE | 0x4282, 0, STATUS);
+        let filter = child(
+            hwnd,
+            "EDIT",
+            "",
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+            FILTER,
+        );
+        SendMessageW(
+            filter,
+            EM_SETCUEBANNER,
+            1,
+            wide("筛选当前目录").as_ptr() as isize,
+        );
+        let close_filter = child(
+            hwnd,
+            "BUTTON",
+            "×",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            0,
+            CLOSE_FILTER,
+        );
         let metrics = child(hwnd, "STATIC", "", SS_OWNERDRAW, 0, MONITOR);
         let search = child(
             hwnd,
@@ -141,11 +171,7 @@ impl App {
                 (control, *width)
             })
             .collect();
-        let progress_bar = child(hwnd, "msctls_progress32", "", PBS_SMOOTH, 0, 0);
-        SendMessageW(progress_bar, PBM_SETRANGE32, 0, 10_000);
-        SetWindowTheme(progress_bar, wide("").as_ptr(), wide("").as_ptr());
-        SendMessageW(progress_bar, PBM_SETBARCOLOR, 0, ROSE as isize);
-        SendMessageW(progress_bar, PBM_SETBKCOLOR, 0, BLUSH as isize);
+        let progress_bar = child(hwnd, "STATIC", "", SS_OWNERDRAW, 0, PROGRESS);
         let registration = drop_target::Registration::register(list, hwnd);
         if let Err(e) = &registration {
             error(hwnd, &format!("无法注册文件拖放：{e}"));
@@ -154,6 +180,9 @@ impl App {
             list,
             status,
             search,
+            filter,
+            close_filter,
+            filtering: false,
             buttons,
             profiles,
             filtered: Vec::new(),
@@ -171,6 +200,7 @@ impl App {
             progress_bar,
             stop: None,
             shown_progress: 0,
+            completed: None,
             drag: None,
             dragging_out: false,
             hovered: None,
@@ -196,6 +226,8 @@ impl App {
         set_font(self.list, normal);
         set_font(self.status, normal);
         set_font(self.search, normal);
+        set_font(self.filter, normal);
+        set_font(self.close_filter, normal);
         set_font(self.path, normal);
         set_font(self.metrics, normal);
         for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons) {
@@ -244,7 +276,7 @@ impl App {
         }
         move_control(field, s(28), s(107), (right - s(28)).max(1), s(31));
         let top = 151;
-        let footer = 51 + if remote { MONITOR_HEIGHT + 5 } else { 0 };
+        let footer = if remote { 105 } else { 20 };
         let list_height = (rect.bottom - s(top + footer) - dy).max(1);
         move_control(self.list, s(28), s(top) + dy, w, list_height);
         let widths = if remote {
@@ -258,29 +290,19 @@ impl App {
         for (index, width) in widths.into_iter().enumerate() {
             SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, width.max(75) as isize);
         }
-        let in_transfer = self.progress.is_some();
-        let progress_width = s(170);
-        let reserved = if in_transfer {
-            progress_width + s(12)
-        } else {
-            0
-        };
-        move_control(
-            self.progress_bar,
-            rect.right - s(28) - progress_width,
-            rect.bottom - s(35),
-            progress_width,
-            s(12),
-        );
+        move_control(self.progress_bar, s(28), s(95), w, s(4));
+        let status_left = if remote { s(206) } else { s(160) };
         move_control(
             self.status,
-            s(28),
-            rect.bottom - s(42),
-            (w - reserved).max(1),
-            s(29),
+            status_left,
+            s(66),
+            (rect.right - s(28) - status_left).max(1),
+            s(26),
         );
         if remote {
-            move_control(self.metrics, s(28), rect.bottom - s(134), w, s(79));
+            move_control(self.metrics, s(28), rect.bottom - s(97), w, s(79));
+            move_control(self.filter, rect.right - s(306), s(31), s(232), s(23));
+            move_control(self.close_filter, rect.right - s(65), s(30), s(25), s(25));
         }
         RedrawWindow(
             hwnd,
@@ -406,6 +428,7 @@ impl App {
         ShowWindow(self.path, remote_visibility);
         ShowWindow(self.metrics, remote_visibility);
         if !remote_view {
+            self.hide_filter();
             self.monitor = None;
         }
         for &(button, _) in &self.remote_buttons {
@@ -467,14 +490,36 @@ impl App {
         }
     }
 
-    unsafe fn render_directory(&self) {
+    fn entry(&self, row: usize) -> Option<&remote::Entry> {
+        self.directory
+            .as_ref()?
+            .entries
+            .get(*self.filtered.get(row)?)
+    }
+
+    unsafe fn hide_filter(&mut self) {
+        self.filtering = false;
+        label(self.filter, "");
+        ShowWindow(self.filter, SW_HIDE);
+        ShowWindow(self.close_filter, SW_HIDE);
+    }
+
+    unsafe fn render_directory(&mut self) {
         let Some(dir) = &self.directory else {
             return;
         };
+        let filter = text(self.filter).trim().to_lowercase();
+        self.filtered.clear();
+        self.pulse = None;
+        self.hovered = None;
         label(self.path, &dir.path);
         SendMessageW(self.list, WM_SETREDRAW, 0, 0);
         SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
         for (index, entry) in dir.entries.iter().enumerate() {
+            if !filter.is_empty() && !entry.name.to_lowercase().contains(&filter) {
+                continue;
+            }
+            self.filtered.push(index);
             let kind = if entry.dir() {
                 "文件夹"
             } else if entry.file() {
@@ -488,24 +533,48 @@ impl App {
                 "—".into()
             };
             let modified = entry.stat.mtime.map(time_label).unwrap_or("—".into());
-            row(self.list, index, &[&entry.name, &size, kind, &modified]);
+            row(
+                self.list,
+                self.filtered.len() - 1,
+                &[&entry.name, &size, kind, &modified],
+            );
         }
         SendMessageW(self.list, WM_SETREDRAW, 1, 0);
         invalidate(self.list);
+        self.directory_status();
+        self.selection_changed();
+    }
+
+    unsafe fn directory_status(&mut self) {
+        let Some(dir) = &self.directory else { return };
+        self.status_color = if self.edit_failed { FAILURE } else { MUTED };
         let skipped = if dir.skipped == 0 {
             String::new()
         } else {
             format!(" · {} 个名称无法显示", dir.skipped)
         };
-        if self.editing {
+        if self.stop.is_some() {
+            self.update_progress();
+        } else if self.filtering {
+            label(
+                self.status,
+                &format!(
+                    "匹配 {} / {} 项{skipped}",
+                    self.filtered.len(),
+                    dir.entries.len()
+                ),
+            );
+        } else if self.editing {
             label(self.status, &self.edit_status);
         } else {
             label(
                 self.status,
-                &format!("已连接 · {} 个项目{skipped}", dir.entries.len()),
+                &format!(
+                    "已连接 · {} 个项目{skipped}  ·  Ctrl+F 筛选",
+                    dir.entries.len()
+                ),
             );
         }
-        self.selection_changed();
     }
 
     unsafe fn poll(&mut self, hwnd: HWND) {
@@ -528,7 +597,7 @@ impl App {
                 self.editing = false;
                 self.stop = None;
                 self.directory = None;
-                self.clear_progress(hwnd);
+                self.clear_progress();
                 self.switch(hwnd, false);
                 self.populate();
                 self.status("SSH 会话已结束。", FAILURE);
@@ -626,6 +695,15 @@ impl App {
                 }
             }
             Event::Browsed(dir) => {
+                if self
+                    .directory
+                    .as_ref()
+                    .is_some_and(|old| old.path != dir.path)
+                {
+                    self.hide_filter();
+                    self.layout(hwnd);
+                    SetFocus(self.list);
+                }
                 self.directory = Some(dir);
                 self.render_directory();
             }
@@ -640,7 +718,9 @@ impl App {
                     .position(|entry| entry.name == name);
                 self.directory = Some(directory);
                 self.render_directory();
-                if let Some(index) = highlight {
+                if let Some(index) =
+                    highlight.and_then(|index| self.filtered.iter().position(|item| *item == index))
+                {
                     SendMessageW(self.list, LVM_ENSUREVISIBLE, index, 0);
                     self.pulse = Some((index, std::time::Instant::now()));
                     if !animations() {
@@ -660,9 +740,7 @@ impl App {
                     progress.bytes = progress.total;
                 }
                 self.update_progress();
-                if self.editing {
-                    self.clear_progress(hwnd);
-                }
+                self.completed = Some(std::time::Instant::now());
                 if self.dragging_out {
                     self.status("文件已就绪，交由 Windows 复制…", MUTED);
                 } else {
@@ -693,7 +771,7 @@ impl App {
                 error(hwnd, &message);
             }
             Event::Failed(message) => {
-                self.clear_progress(hwnd);
+                self.clear_progress();
                 if self.directory.is_none() {
                     self.session = None;
                 }
@@ -724,10 +802,10 @@ impl App {
         }
     }
 
-    unsafe fn clear_progress(&mut self, hwnd: HWND) {
+    unsafe fn clear_progress(&mut self) {
+        self.completed = None;
         if self.progress.take().is_some() {
             ShowWindow(self.progress_bar, SW_HIDE);
-            self.layout(hwnd);
         }
     }
 
@@ -760,8 +838,9 @@ impl App {
             done: 0,
             count: 0,
         });
+        self.completed = None;
         self.shown_progress = 0;
-        SendMessageW(self.progress_bar, PBM_SETPOS, 0, 0);
+        SetWindowLongPtrW(self.progress_bar, GWLP_USERDATA, 0);
         ShowWindow(self.progress_bar, SW_SHOW);
         self.layout(hwnd);
         self.selection_changed();
@@ -795,6 +874,16 @@ impl App {
     }
 
     unsafe fn tick_progress(&mut self) {
+        if self
+            .completed
+            .is_some_and(|time| time.elapsed().as_millis() > 1600)
+        {
+            self.clear_progress();
+            if !self.busy && text(self.status).starts_with("传输完成 ·") {
+                self.directory_status();
+            }
+            return;
+        }
         let Some(p) = &self.progress else {
             return;
         };
@@ -812,12 +901,12 @@ impl App {
             } else {
                 target
             };
-            SendMessageW(
+            SetWindowLongPtrW(
                 self.progress_bar,
-                PBM_SETPOS,
-                self.shown_progress as usize,
-                0,
+                GWLP_USERDATA,
+                self.shown_progress as isize,
             );
+            invalidate(self.progress_bar);
         }
     }
 
@@ -838,7 +927,7 @@ impl App {
         let operation = if id == DOWNLOAD {
             let entries: Vec<_> = selected(self.list)
                 .into_iter()
-                .filter_map(|i| dir.entries.get(i).cloned())
+                .filter_map(|i| self.entry(i).cloned())
                 .collect();
             if entries.is_empty() {
                 return;
@@ -875,9 +964,8 @@ impl App {
     }
 
     unsafe fn drop_directory(&self, point: POINT) -> Option<usize> {
-        let dir = self.directory.as_ref()?;
         self.hit_row(point)
-            .filter(|i| dir.entries.get(*i).is_some_and(remote::Entry::dir))
+            .filter(|i| self.entry(*i).is_some_and(remote::Entry::dir))
     }
 
     unsafe fn drag_state(&mut self, hwnd: HWND, drag: Option<Option<usize>>) {
@@ -887,10 +975,9 @@ impl App {
             label(
                 self.status,
                 &match drag {
-                    Some(Some(index)) => format!(
-                        "释放以上传到 {}",
-                        self.directory.as_ref().unwrap().entries[index].name
-                    ),
+                    Some(Some(index)) => {
+                        format!("释放以上传到 {}", self.entry(index).unwrap().name)
+                    }
                     Some(None) => "释放以上传到当前目录".into(),
                     None => self
                         .directory
@@ -963,10 +1050,9 @@ impl App {
     }
 
     unsafe fn chosen(&self) -> Option<&remote::Entry> {
-        let dir = self.directory.as_ref()?;
         let indices = selected(self.list);
         if indices.len() == 1 {
-            dir.entries.get(indices[0])
+            self.entry(indices[0])
         } else {
             None
         }
@@ -994,7 +1080,7 @@ impl App {
             REMOVE => {
                 let names: Vec<_> = selected(self.list)
                     .into_iter()
-                    .filter_map(|i| dir.entries.get(i).map(|entry| entry.name.clone()))
+                    .filter_map(|i| self.entry(i).map(|entry| entry.name.clone()))
                     .collect();
                 let question = match names.as_slice() {
                     [] => return,
@@ -1070,7 +1156,7 @@ impl App {
         };
         if self.stop.is_some() {
             add(CANCEL_TRANSFER, "取消传输");
-        } else if let (Some(index), Some(dir)) = (hit, &self.directory) {
+        } else if let Some(index) = hit {
             let already_selected = indices.contains(&index);
             if !already_selected {
                 let state = LVITEMW {
@@ -1091,7 +1177,7 @@ impl App {
                 std::slice::from_ref(&index)
             };
             if let [index] = entries
-                && let Some(entry) = dir.entries.get(*index)
+                && let Some(entry) = self.entry(*index)
             {
                 if entry.dir() {
                     add(OPEN_FOLDER, "打开文件夹");
@@ -1104,8 +1190,7 @@ impl App {
                 }
             }
             if entries.iter().all(|i| {
-                dir.entries
-                    .get(*i)
+                self.entry(*i)
                     .is_some_and(|entry| entry.file() || entry.dir())
             }) {
                 add(DOWNLOAD, "下载所选");
@@ -1114,6 +1199,9 @@ impl App {
         } else {
             add(CREATE_FILE, "新建文件");
             add(UPLOAD, "上传文件");
+        }
+        if !self.busy {
+            add(FIND, "筛选当前目录\tCtrl+F");
         }
         if self.editing && !self.busy {
             add(
@@ -1141,10 +1229,31 @@ impl App {
     }
 
     unsafe fn command(&mut self, hwnd: HWND, id: u16) {
+        if id == FIND {
+            let field = if self.directory.is_some() {
+                self.filtering = true;
+                ShowWindow(self.filter, SW_SHOW);
+                ShowWindow(self.close_filter, SW_SHOW);
+                self.layout(hwnd);
+                self.filter
+            } else {
+                self.search
+            };
+            SetFocus(field);
+            SendMessageW(field, EM_SETSEL, 0, -1);
+            return;
+        }
         if let Some(dir) = &self.directory {
             match id {
+                FILTER if self.filtering => self.render_directory(),
+                CLOSE_FILTER if self.filtering => {
+                    self.hide_filter();
+                    self.render_directory();
+                    self.layout(hwnd);
+                    SetFocus(self.list);
+                }
                 BACK if self.stop.is_none() && !self.editing && !self.busy => {
-                    self.clear_progress(hwnd);
+                    self.clear_progress();
                     self.session = None;
                     self.directory = None;
                     self.filtered.clear();
@@ -1254,7 +1363,7 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
         }
         let entries: Vec<_> = selected(app.list)
             .into_iter()
-            .filter_map(|index| dir.entries.get(index).cloned())
+            .filter_map(|index| app.entry(index).cloned())
             .collect();
         if entries.is_empty() || entries.iter().any(|entry| !entry.dir() && !entry.file()) {
             return;
@@ -1320,7 +1429,7 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
     });
     let mut app = cell.borrow_mut();
     app.dragging_out = false;
-    app.clear_progress(hwnd);
+    app.clear_progress();
     if app.status_color != FAILURE {
         match result {
             Ok(true) => app.status("已交给 Windows 复制", STATUS_TEXT_SUCCESS),
@@ -1514,6 +1623,30 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     // Owner drawing can occur synchronously during layout and EnableWindow.
     if msg == WM_DRAWITEM && lp != 0 {
         let item = &*(lp as *const DRAWITEMSTRUCT);
+        if item.CtlID == u32::from(PROGRESS) {
+            let mut bar = item.rcItem;
+            let progress = GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) as i32;
+            bar.right = bar.right * progress / 10_000;
+            fill(item.hDC, &bar, ROSE);
+            bar.left = bar.right;
+            bar.right = item.rcItem.right;
+            fill(item.hDC, &bar, BLUSH);
+            return 1;
+        }
+        if item.CtlID == u32::from(CLOSE_FILTER) {
+            let focused = item.itemState & (ODS_SELECTED | ODS_FOCUS) != 0;
+            fill(item.hDC, &item.rcItem, if focused { BLUSH } else { PANEL });
+            let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
+            paint_text(
+                item.hDC,
+                &mut item.rcItem.clone(),
+                "×",
+                font,
+                INK,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            return 1;
+        }
         if item.CtlType == ODT_BUTTON {
             draw_button(item, matches!(item.CtlID as u16, ADD | CONNECT));
             return 1;
@@ -1540,7 +1673,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     return 0;
                 }
                 let id = wp as u16;
-                if id != SEARCH || (wp >> 16) as u32 == EN_CHANGE {
+                if !matches!(id, SEARCH | FILTER) || (wp >> 16) as u32 == EN_CHANGE {
                     app.command(hwnd, id);
                 }
                 return 0;
@@ -1571,7 +1704,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let selected = app.drop_directory(drop.point);
                 if let Some(dir) = &app.directory {
                     let target = selected
-                        .map(|i| remote::join(&dir.path, &dir.entries[i].name))
+                        .map(|i| remote::join(&dir.path, &app.entry(i).unwrap().name))
                         .unwrap_or_else(|| dir.path.clone());
                     app.launch_transfer(
                         hwnd,
@@ -1701,10 +1834,35 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let dc = BeginPaint(hwnd, &mut paint);
                 fill(dc, &paint.rcPaint, CANVAS);
                 let s = |n| scale(hwnd, n);
+                let mut client = RECT::default();
+                GetClientRect(hwnd, &mut client);
+                if app.filtering {
+                    let pen = CreatePen(PS_SOLID, 1, ROSE);
+                    let brush = CreateSolidBrush(PANEL);
+                    let old_pen = SelectObject(dc, pen);
+                    let old_brush = SelectObject(dc, brush);
+                    RoundRect(
+                        dc,
+                        client.right - s(320),
+                        s(23),
+                        client.right - s(28),
+                        s(62),
+                        s(39),
+                        s(39),
+                    );
+                    SelectObject(dc, old_pen);
+                    SelectObject(dc, old_brush);
+                    DeleteObject(pen);
+                    DeleteObject(brush);
+                }
                 let mut title = RECT {
                     left: s(28),
                     top: s(22),
-                    right: s(580),
+                    right: if app.filtering {
+                        client.right - s(330)
+                    } else {
+                        client.right - s(28)
+                    },
                     bottom: s(67),
                 };
                 let remote = app.directory.is_some();
@@ -1723,7 +1881,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let mut subtitle = RECT {
                     left: s(30),
                     top: s(68),
-                    right: s(580),
+                    right: if remote { s(196) } else { s(150) },
                     bottom: s(92),
                 };
                 paint_text(
@@ -1823,6 +1981,25 @@ pub fn run() -> io::Result<()> {
                 0 => return Ok(()),
                 _ => {
                     if msg.message == WM_KEYDOWN
+                        && msg.wParam == b'F' as usize
+                        && GetKeyState(VK_CONTROL as i32) < 0
+                    {
+                        SendMessageW(hwnd, WM_COMMAND, FIND as usize, 0);
+                    } else if msg.message == WM_KEYDOWN
+                        && msg.wParam == VK_ESCAPE as usize
+                        && IsWindowVisible(GetDlgItem(hwnd, FILTER as i32)) != 0
+                    {
+                        SendMessageW(hwnd, WM_COMMAND, CLOSE_FILTER as usize, 0);
+                    } else if msg.message == WM_KEYDOWN
+                        && msg.wParam == VK_RETURN as usize
+                        && GetDlgCtrlID(msg.hwnd) == FILTER as i32
+                    {
+                        let list = GetDlgItem(hwnd, LIST as i32);
+                        if SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) > 0 {
+                            SetFocus(list);
+                            select(list, 0);
+                        }
+                    } else if msg.message == WM_KEYDOWN
                         && msg.wParam == VK_RETURN as usize
                         && GetDlgCtrlID(msg.hwnd) == PATH as i32
                     {

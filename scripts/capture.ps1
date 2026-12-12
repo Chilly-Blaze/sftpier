@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -42,6 +42,8 @@ public static class Capture {
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
+    [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)]
+    public static extern IntPtr ReadText(IntPtr h, uint m, UIntPtr w, StringBuilder text);
     public static IntPtr Find(uint pid, string cls) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, state) => {
@@ -90,7 +92,7 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @()
-if ($View -in 'remote','remote-new','transfers','edit','conflict' -or $View.StartsWith('monitor-')) {
+if ($View -in 'remote','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
     if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
@@ -122,6 +124,20 @@ try {
         }
     }
     Start-Sleep -Milliseconds 780
+    if ($View -eq 'filter') {
+        $list = [Capture]::GetDlgItem($main, 100)
+        $initial = [Capture]::SendMessage($list, 0x1004, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt32()
+        [void][Capture]::SendMessage($main, 0x111, [UIntPtr]131, [IntPtr]::Zero)
+        $filter = [Capture]::GetDlgItem($main, 132)
+        foreach ($ch in 'TXT'.ToCharArray()) {
+            [void][Capture]::PostMessage($filter, 0x102, [UIntPtr][int]$ch, [IntPtr]::Zero)
+        }
+        Start-Sleep -Milliseconds 600
+        if (![Capture]::Tree($main).Contains("匹配 2 / $initial") -or
+            [Capture]::SendMessage($list, 0x1004, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 2) {
+            throw 'Unexpected filter result'
+        }
+    }
     if ($View.StartsWith('monitor-')) {
         $expected = switch ($View) {
             'monitor-linux' { '25%' }
@@ -194,6 +210,30 @@ try {
             Get-Item -LiteralPath "$name.png"
         } finally { $image.Dispose() }
     } finally { $graphics.Dispose(); $full.Dispose() }
+    if ($View -eq 'transfers') {
+        $progress = [Capture]::GetDlgItem($main, 134)
+        if (![Capture]::IsWindowVisible($progress)) { throw 'Missing transfer progress' }
+        Start-Sleep -Milliseconds 1600
+        if ([Capture]::IsWindowVisible($progress) -or ![Capture]::Tree($main).Contains('已连接')) {
+            throw 'Transfer progress did not clear'
+        }
+    }
+    if ($View -eq 'filter') {
+        [void][Capture]::PostMessage($filter, 0x100, [UIntPtr]13, [IntPtr]::Zero)
+        [void][Capture]::PostMessage($list, 0x100, [UIntPtr]113, [IntPtr]::Zero)
+        $form = Get-WindowHandle $process.Id 'SftPier.Form'
+        $value = [Text.StringBuilder]::new(100)
+        [void][Capture]::ReadText([Capture]::GetDlgItem($form, 100), 13, [UIntPtr]100, $value)
+        [void][Capture]::PostMessage($form, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
+        if ($value.ToString() -ne 'README.txt') { throw "Wrong filtered target: $value" }
+        Start-Sleep -Milliseconds 250
+        [void][Capture]::PostMessage($list, 0x100, [UIntPtr]27, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 250
+        if ([Capture]::IsWindowVisible($filter) -or
+            [Capture]::SendMessage($list, 0x1004, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne $initial) {
+            throw 'Esc did not restore the list'
+        }
+    }
     if ($View -eq 'conflict') {
         $copy = Join-Path $remote.DirectoryName 'SftPier-verify-edit_copy.txt'
         if (Test-Path -LiteralPath $copy) { throw 'Test copy already exists' }
