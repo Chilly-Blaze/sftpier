@@ -17,6 +17,7 @@ use std::{
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const HEARTBEAT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
@@ -90,11 +91,18 @@ pub struct Remote {
     pub(crate) sftp: Sftp,
     pub(crate) session: Session,
     pub(crate) platform: Platform,
+    profile: Profile,
+    base: PathBuf,
 }
 
 impl Remote {
     pub(crate) fn connect(profile: &Profile, base: &Path) -> Result<Self> {
-        let session = authenticated_session(profile, base, 12_000, true)?;
+        Self::open(profile, base, true)
+    }
+
+    fn open(profile: &Profile, base: &Path, remember: bool) -> Result<Self> {
+        let session = authenticated_session(profile, base, 12_000, remember)?;
+        session.set_keepalive(true, HEARTBEAT.as_secs() as u32);
         let sftp = session
             .sftp()
             .map_err(|e| failure(format!("无法启动 SFTP：{e}")))?;
@@ -102,7 +110,22 @@ impl Remote {
             sftp,
             session,
             platform: profile.platform,
+            profile: profile.clone(),
+            base: base.to_owned(),
         })
+    }
+
+    // Require a round trip before starting work. A successful keepalive write alone
+    // cannot detect a half-open TCP connection. Never replay a partial mutation.
+    pub(crate) fn ensure_connected(&mut self) -> Result<()> {
+        match self.sftp.stat(Path::new(".")) {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.code(), ErrorCode::SFTP(code) if code != 6 && code != 7) => Ok(()),
+            Err(_) => {
+                *self = Self::open(&self.profile, &self.base, false)?;
+                Ok(())
+            }
+        }
     }
 
     fn browse(&self, path: &str) -> Result<Directory> {
@@ -429,7 +452,7 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path, remember: bool
             atomic_json(&path, &hosts)?;
             Ok(())
         }
-        None => Err(failure("监控连接需要已保存的主机密钥。")),
+        None => Err(failure("连接需要已保存的主机密钥。")),
     }
 }
 
@@ -524,7 +547,7 @@ impl Worker {
                     .map_err(|e| failure(format!("无法打开默认路径 {}：{e}", profile.path)))?;
                 Ok((remote, directory))
             });
-            let (remote, directory) = match connected {
+            let (mut remote, directory) = match connected {
                 Ok(ready) => ready,
                 Err(e) => {
                     let _ = outbox.send(Event::Failed(e.to_string()));
@@ -537,12 +560,17 @@ impl Worker {
             }
             let mut editing: Option<Editing> = None;
             let mut last_poll = Instant::now();
+            let mut heartbeat = Instant::now();
             loop {
+                if heartbeat.elapsed() >= HEARTBEAT {
+                    let _ = remote.session.keepalive_send();
+                    heartbeat = Instant::now();
+                }
                 if let Some(edit) = &mut editing
                     && last_poll.elapsed() >= Duration::from_millis(350)
                 {
                     last_poll = Instant::now();
-                    let event = match edit.poll(&remote) {
+                    let event = match edit.poll(&mut remote) {
                         Update::Waiting => None,
                         Update::Saved(name) => Some(Event::EditSaved(name)),
                         Update::Failed(message) => Some(Event::EditFailed(message)),
@@ -557,18 +585,26 @@ impl Worker {
                         return;
                     }
                 }
-                let command = if editing.is_some() {
-                    match inbox.recv_timeout(Duration::from_millis(350)) {
-                        Ok(command) => command,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
-                } else {
-                    match inbox.recv() {
-                        Ok(command) => command,
-                        Err(_) => return,
-                    }
+                let mut wait = HEARTBEAT.saturating_sub(heartbeat.elapsed());
+                if editing.is_some() {
+                    wait = wait.min(Duration::from_millis(350));
+                }
+                let command = match inbox.recv_timeout(wait) {
+                    Ok(command) => command,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 };
+                if !matches!(command, Command::KeepEdit | Command::FinishEdit)
+                    && let Err(e) = remote.ensure_connected()
+                {
+                    if outbox
+                        .send(Event::Failed(format!("重新连接失败：{e}")))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 let event = match command {
                     Command::Open { directory, name } => {
                         if editing.is_some() {
@@ -683,7 +719,13 @@ mod tests {
             None,
         )
         .unwrap();
-        let remote = Remote::connect(&profile, &path).unwrap();
+        let mut remote = Remote::connect(&profile, &path).unwrap();
+        remote.session.keepalive_send().unwrap();
+        remote
+            .session
+            .disconnect(None, "test idle disconnect", None)
+            .unwrap();
+        remote.ensure_connected().unwrap();
         let dir = remote.browse("/").unwrap();
         assert_eq!(dir.path, "/");
         assert!(

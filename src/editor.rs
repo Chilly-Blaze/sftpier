@@ -150,7 +150,7 @@ impl Editing {
         self.finish = true;
     }
 
-    pub fn poll(&mut self, remote: &Remote) -> Update {
+    pub fn poll(&mut self, remote: &mut Remote) -> Update {
         match self.step(remote) {
             Ok(update) => update,
             Err(e) => {
@@ -165,7 +165,7 @@ impl Editing {
         }
     }
 
-    fn step(&mut self, remote: &Remote) -> Result<Update> {
+    fn step(&mut self, remote: &mut Remote) -> Result<Update> {
         let now = Instant::now();
         if now < self.retry_at {
             return Ok(Update::Waiting);
@@ -196,6 +196,7 @@ impl Editing {
             if !self.candidate.is_some_and(|(_, at)| at.elapsed() >= SETTLE) {
                 return Ok(Update::Waiting);
             }
+            remote.ensure_connected()?;
             self.upload(remote, current)?;
             self.last = current;
             self.candidate = None;
@@ -500,7 +501,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let remote = Remote::connect(&profile, &base).unwrap();
+        let mut remote = Remote::connect(&profile, &base).unwrap();
         let name = format!("editing-{}.txt", std::process::id());
         let target = join("/", &name);
         let mut file = remote.exclusive(&target, 0o600).unwrap();
@@ -510,29 +511,33 @@ mod tests {
             Ok(EditorProcess(0))
         })
         .unwrap();
+        remote
+            .session
+            .disconnect(None, "test idle edit", None)
+            .unwrap();
         fs::write(&edit.file, b"two").unwrap();
-        assert!(matches!(edit.poll(&remote), Update::Waiting));
+        assert!(matches!(edit.poll(&mut remote), Update::Waiting));
         edit.candidate.as_mut().unwrap().1 -= SETTLE;
-        assert!(matches!(edit.poll(&remote), Update::Saved(_)));
+        assert!(matches!(edit.poll(&mut remote), Update::Saved(_)));
         assert_eq!(
             digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
             Hash::from(Sha256::digest(b"two"))
         );
         edit.finish();
-        assert!(matches!(edit.poll(&remote), Update::Waiting));
+        assert!(matches!(edit.poll(&mut remote), Update::Waiting));
         edit.changed_at -= SETTLE;
         *edit.closed_at.as_mut().unwrap() -= SETTLE;
-        assert!(matches!(edit.poll(&remote), Update::Finished(_)));
+        assert!(matches!(edit.poll(&mut remote), Update::Finished(_)));
         assert!(!edit.file.exists());
         let mut viewer = Editing::open_with(&remote, &base, target.clone(), name.clone(), |_| {
             Ok(EditorProcess(0))
         })
         .unwrap();
         viewer.finish();
-        assert!(matches!(viewer.poll(&remote), Update::Waiting));
+        assert!(matches!(viewer.poll(&mut remote), Update::Waiting));
         viewer.changed_at -= SETTLE;
         *viewer.closed_at.as_mut().unwrap() -= SETTLE;
-        assert!(matches!(viewer.poll(&remote), Update::Finished(_)));
+        assert!(matches!(viewer.poll(&mut remote), Update::Finished(_)));
         assert_eq!(
             digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
             Hash::from(Sha256::digest(b"two"))
@@ -545,9 +550,9 @@ mod tests {
         outside.write_all(b"outside").unwrap();
         outside.close().unwrap();
         fs::write(&conflict.file, b"local").unwrap();
-        assert!(matches!(conflict.poll(&remote), Update::Waiting));
+        assert!(matches!(conflict.poll(&mut remote), Update::Waiting));
         conflict.candidate.as_mut().unwrap().1 -= SETTLE;
-        assert!(matches!(conflict.poll(&remote), Update::Failed(_)));
+        assert!(matches!(conflict.poll(&mut remote), Update::Failed(_)));
         assert_eq!(fs::read(&conflict.file).unwrap(), b"local");
         assert_eq!(
             digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
