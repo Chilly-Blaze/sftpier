@@ -58,10 +58,16 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start(profile: Profile, base: PathBuf, platform: Platform) -> Self {
+    pub fn start(
+        profile: Profile,
+        base: PathBuf,
+        platform: Platform,
+        lease: std::sync::Arc<std::os::windows::io::OwnedHandle>,
+    ) -> Self {
         let (send, updates) = mpsc::channel();
         let (stop, stopped) = mpsc::channel();
         thread::spawn(move || {
+            let _lease = lease;
             let command = match platform {
                 Platform::Linux => LINUX.into(),
                 Platform::Windows => {

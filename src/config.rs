@@ -2,11 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::windows::fs::OpenOptionsExt,
+    os::windows::io::{FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
-use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+use windows_sys::Win32::{
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LocalFree},
+    Security::Cryptography::*,
+    System::Threading::CreateMutexW,
+};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -26,7 +30,7 @@ impl Platform {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
     pub host: String,
@@ -81,9 +85,41 @@ impl Profile {
     pub fn password(&self) -> io::Result<Zeroizing<String>> {
         unprotect(&self.secret)
     }
+
+    pub fn reserve(&self) -> io::Result<OwnedHandle> {
+        use sha2::{Digest, Sha256};
+        let host = self
+            .host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_lowercase();
+        let host = host
+            .parse::<std::net::IpAddr>()
+            .map_or(host, |ip| ip.to_string());
+        let user = if self.platform == Platform::Windows {
+            self.user.to_lowercase()
+        } else {
+            self.user.clone()
+        };
+        let hash = Sha256::digest(format!("{host}\0{}\0{user}", self.port));
+        let name = crate::win::wide(&format!(r"Local\SftPier.Connection.{hash:x}"));
+        // Object lifetime, not thread ownership, spans reconnects and monitoring.
+        unsafe {
+            let raw = CreateMutexW(null(), 0, name.as_ptr());
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+            let handle = OwnedHandle::from_raw_handle(raw);
+            if existing {
+                return Err(io::Error::other("此连接已在另一个轻栈窗口中使用。"));
+            }
+            Ok(handle)
+        }
+    }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Store {
     profiles: Vec<Profile>,
@@ -92,7 +128,17 @@ struct Store {
 pub struct Profiles {
     pub base: PathBuf,
     store: Store,
-    _lock: File,
+}
+
+// Serialize read-modify-replace across windows, including first-use host pins.
+pub fn data_lock(base: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(base.join("instance.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 impl Profiles {
@@ -106,28 +152,23 @@ impl Profiles {
 
     pub fn open_at(base: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&base)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .share_mode(0)
-            .open(base.join("instance.lock"))
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("无法独占应用数据目录 {}：{e}", base.display()),
-                )
-            })?;
-        let store = match fs::read(base.join("connections.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Store::default(),
-            Err(e) => return Err(e),
-        };
-        Ok(Self {
-            base,
-            store,
-            _lock: lock,
-        })
+        let store = Self::read(&base)?;
+        Ok(Self { base, store })
+    }
+
+    fn read(base: &Path) -> io::Result<Store> {
+        match fs::read(base.join("connections.json")) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn refresh(&mut self) -> io::Result<bool> {
+        let store = Self::read(&self.base)?;
+        let changed = self.store != store;
+        self.store = store;
+        Ok(changed)
     }
 
     pub fn items(&self) -> &[Profile] {
@@ -135,7 +176,14 @@ impl Profiles {
     }
 
     pub fn change(&mut self, index: Option<usize>, value: Option<Profile>) -> io::Result<()> {
-        let mut store = self.store.clone();
+        let _lock = data_lock(&self.base)?;
+        let mut store = Self::read(&self.base)?;
+        if index.is_some() && self.store != store {
+            self.store = store;
+            return Err(io::Error::other(
+                "其他窗口已更新连接列表，请重新选择后操作。",
+            ));
+        }
         match (index, value) {
             (Some(i), Some(profile)) => store.profiles[i] = profile,
             (None, Some(profile)) => store.profiles.push(profile),
@@ -225,7 +273,7 @@ mod tests {
             .join(".work")
             .join(format!("profiles-{}", std::process::id()));
         let mut store = Profiles::open_at(path.clone()).unwrap();
-        assert!(Profiles::open_at(path.clone()).is_err());
+        let mut second = Profiles::open_at(path.clone()).unwrap();
         for name in ["一", "二"] {
             let p = Profile::new(
                 name.into(),
@@ -237,8 +285,24 @@ mod tests {
                 None,
             )
             .unwrap();
-            store.change(None, Some(p)).unwrap();
+            if name == "一" {
+                store.change(None, Some(p)).unwrap();
+            } else {
+                second.change(None, Some(p)).unwrap();
+            }
         }
+        assert!(store.change(Some(0), None).is_err());
+        assert_eq!(store.items().len(), 2);
+        let mut alias = store.items()[0].clone();
+        alias.host = "LOCALHOST.".into();
+        alias.path = "/srv".into();
+        alias.name = "别名".into();
+        let lease = store.items()[0].reserve().unwrap();
+        assert!(alias.reserve().is_err());
+        alias.port += 1;
+        assert!(alias.reserve().is_ok());
+        drop(lease);
+        assert!(store.items()[0].reserve().is_ok());
         let content = fs::read_to_string(path.join("connections.json")).unwrap();
         assert!(!content.contains("round-trip-credential"));
         drop(store);
@@ -256,6 +320,8 @@ mod tests {
         .unwrap();
         store.change(Some(0), Some(p)).unwrap();
         store.change(Some(1), None).unwrap();
+        assert!(second.refresh().unwrap());
+        assert_eq!(second.items(), store.items());
         assert_eq!(store.items().len(), 1);
         assert_eq!(
             &*store.items()[0].password().unwrap(),

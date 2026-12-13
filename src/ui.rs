@@ -384,6 +384,19 @@ impl App {
         );
     }
 
+    unsafe fn refresh_profiles(&mut self) -> bool {
+        match self.profiles.refresh() {
+            Ok(true) => {
+                self.filtered.clear();
+                self.populate();
+                self.status("连接列表已更新，请重新选择。", MUTED);
+            }
+            Err(e) => self.status(&e.to_string(), FAILURE),
+            Ok(false) => return false,
+        }
+        true
+    }
+
     unsafe fn selection_changed(&self) {
         let enabled = self.profile_index().is_some() && !self.busy;
         EnableWindow(self.buttons[0].0, i32::from(!self.busy));
@@ -1259,7 +1272,9 @@ impl App {
                     self.filtered.clear();
                     self.busy = false;
                     self.switch(hwnd, false);
-                    self.populate();
+                    if !self.refresh_profiles() {
+                        self.populate();
+                    }
                 }
                 CREATE_FILE | RENAME | COPY | REMOVE => self.mutate(hwnd, id),
                 UPLOAD | DOWNLOAD | CANCEL_TRANSFER => self.transfer_command(hwnd, id),
@@ -1328,7 +1343,9 @@ impl App {
                 self.profiles.change(Some(index), None)
             }
             CONNECT => {
-                if let Some(index) = index {
+                if let Some(index) = index
+                    && !self.refresh_profiles()
+                {
                     self.start_connection(self.profiles.items()[index].clone());
                 }
                 return;
@@ -1344,7 +1361,11 @@ impl App {
                 self.populate();
                 label(self.status, "连接列表已保存。");
             }
-            Err(e) => error(hwnd, &e.to_string()),
+            Err(e) => {
+                self.filtered.clear();
+                self.populate();
+                error(hwnd, &e.to_string());
+            }
         }
     }
 }
@@ -1668,6 +1689,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         && let Ok(mut app) = cell.try_borrow_mut()
     {
         match msg {
+            WM_ACTIVATE
+                if wp as u16 != WA_INACTIVE as u16 && app.directory.is_none() && !app.busy =>
+            {
+                app.refresh_profiles();
+            }
             WM_COMMAND => {
                 if app.dragging_out && wp as u16 != CANCEL_TRANSFER {
                     return 0;

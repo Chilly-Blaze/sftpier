@@ -431,6 +431,7 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path, remember: bool
         .host_key_hash(HashType::Sha256)
         .ok_or_else(|| failure("服务器未提供可校验的主机密钥。"))?;
     let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
+    let _lock = crate::config::data_lock(base)?;
     let path = base.join("known-hosts.json");
     let mut hosts: BTreeMap<String, String> = match fs::read(&path) {
         Ok(data) => serde_json::from_slice(&data)?,
@@ -543,6 +544,13 @@ impl Worker {
         let (commands, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         thread::spawn(move || {
+            let lease = match profile.reserve() {
+                Ok(handle) => std::sync::Arc::new(handle),
+                Err(e) => {
+                    let _ = outbox.send(Event::Failed(e.to_string()));
+                    return;
+                }
+            };
             let connected = Remote::connect(&profile, &base).and_then(|remote| {
                 let directory = remote
                     .browse(&profile.path)
@@ -556,7 +564,12 @@ impl Worker {
                     return;
                 }
             };
-            let monitor = crate::monitor::Monitor::start(profile, base.clone(), directory.platform);
+            let monitor = crate::monitor::Monitor::start(
+                profile,
+                base.clone(),
+                directory.platform,
+                lease.clone(),
+            );
             if outbox.send(Event::Ready(directory, monitor)).is_err() {
                 return;
             }
