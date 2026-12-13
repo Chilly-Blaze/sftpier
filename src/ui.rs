@@ -1994,7 +1994,9 @@ pub fn run() -> io::Result<()> {
         InitCommonControlsEx(&controls);
         register("SftPier.Main", Some(window))?;
         dialog::register_form()?;
-        let mut profiles = Some(if let Some(port) = verify_port() {
+        let verify = verify_port()
+            .or_else(|| (std::env::args().nth(1).as_deref() == Some("--verify-ui")).then_some(0));
+        let mut profiles = Some(if let Some(port) = verify {
             Profiles::open_at(
                 std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join(".work")

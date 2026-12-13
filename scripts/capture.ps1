@@ -91,17 +91,13 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
-$appArguments = @()
+$appArguments = @('--verify-ui')
 if ($View -in 'remote','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
     if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
 }
-$process = if ($appArguments.Count) {
-    Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
-} else {
-    Start-Process -FilePath $binary -PassThru -WindowStyle Hidden
-}
+$process = Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
 try {
     $main = Get-WindowHandle $process.Id 'SftPier.Main'
     [void][Capture]::ShowWindowAsync($main, 5)

@@ -6,9 +6,8 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use ssh2::{ErrorCode, FileStat, HashType, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 use std::{
-    collections::BTreeMap,
     error::Error,
-    fs, io,
+    io,
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
@@ -436,11 +435,7 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path, remember: bool
     let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
     let _lock = crate::config::data_lock(base)?;
     let path = base.join("known-hosts.json");
-    let mut hosts: BTreeMap<String, String> = match fs::read(&path) {
-        Ok(data) => serde_json::from_slice(&data)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(e.into()),
-    };
+    let mut hosts = crate::config::known_hosts(base)?;
     let endpoint = format!(
         "[{}]:{}",
         profile.host.trim_matches(['[', ']']).to_lowercase(),
@@ -708,6 +703,7 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use zeroize::Zeroizing;
 
     #[test]

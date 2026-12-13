@@ -15,7 +15,15 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 
 替换图标时，关闭正在运行的发布版，用新的多尺寸 ICO 覆盖 `assets/sftpier.ico`，再运行 `pwsh -NoProfile -File scripts/package.ps1`。Cargo 会自动重新编译图标资源。两个版本的 EXE 文件和窗口都使用这份 ICO。`assets/sftpier.svg` 是设计源文件，修改 SVG 后需导出 ICO。
 
-应用在 `sftpier.exe` 同目录的 `SftPier-data` 保存档案和编辑缓存。DPAPI 加密的密码可由原 Windows 用户在原系统上解密。首次连接自动保存主机密钥指纹。指纹变化时连接中止。
+## 数据目录与升级
+
+轻栈通过 Windows 已知文件夹定位当前用户的 `%LOCALAPPDATA%\SftPier-data`。可将此路径粘贴到资源管理器地址栏。移动、重命名或替换 EXE 后，同一 Windows 用户的各个窗口共享连接档案、主机指纹、编辑工作区和拖放缓存。
+
+首次从旧版升级时，请先关闭旧版，将新版 EXE 放在原来的 `SftPier-data` 文件夹旁启动一次。确认连接列表后即可移动 EXE。若已经移动了 EXE，可将它放回原处完成首次启动。旧版文件保留为备份，旧的编辑副本仍在原目录的 `edits` 下。
+
+- 用户目录尚无 `connections.json` 时，轻栈从当前 EXE 旁导入旧连接和 `known-hosts.json`。主机指纹冲突会中止导入。已保存的用户档案优先，包括主动清空的连接列表。
+- `connections.json` 使用 UTF-8 JSON。配置格式版本 `schema_version` 独立于应用版本。当前为 1，兼容旧版无版本号的 `profiles` 数组结构。缺少系统、端口或路径时分别采用 Linux、22 和当前目录 `.`。编辑时保留同一格式下的未知字段。遇到更高版本或损坏的配置会提示错误并保留原文件。
+- 备份时请一并保存 `connections.json` 和 `known-hosts.json`。密码密文由 Windows DPAPI 绑定到原系统和原用户。首次连接自动记录主机密钥指纹，指纹变化时连接中止。
 
 ## 操作
 
