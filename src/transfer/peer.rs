@@ -8,6 +8,7 @@ use std::{os::windows::io::AsRawHandle, ptr::null_mut};
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 mod direct;
+mod packed;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Endpoint {
@@ -49,11 +50,23 @@ struct Plan {
 }
 
 impl Plan {
-    fn scan(&mut self, remote: &Remote, path: String, depth: usize, link: &Link) -> Result<()> {
+    fn scan(
+        &mut self,
+        remote: &Remote,
+        path: String,
+        depth: usize,
+        link: &Link,
+        listed: Option<FileStat>,
+    ) -> Result<()> {
         check_depth(link.stop, depth)?;
         link.available()?;
         let from = join(&self.source, &path);
-        let stat = remote.sftp.lstat(Path::new(&from))?;
+        // READDIR normally includes the same attributes as LSTAT. Recheck
+        // directories before descending and incomplete file records individually.
+        let stat = match listed {
+            Some(s) if s.is_file() && s.size.is_some() && s.mtime.is_some() => s,
+            _ => remote.sftp.lstat(Path::new(&from))?,
+        };
         let dir = stat.is_dir();
         if !dir && !stat.is_file() {
             return Err(failure(format!("无法传输链接或特殊文件：{path}")));
@@ -75,7 +88,13 @@ impl Plan {
                 return Err(failure("目录包含无法传输的文件名。"));
             }
             for entry in entries {
-                self.scan(remote, join(&path, &entry.name), depth + 1, link)?;
+                self.scan(
+                    remote,
+                    join(&path, &entry.name),
+                    depth + 1,
+                    link,
+                    Some(entry.stat),
+                )?;
             }
         }
         Ok(())
@@ -99,6 +118,8 @@ impl Plan {
 #[derive(Serialize, Deserialize)]
 enum Request {
     Push(Endpoint, String),
+    Pack,
+    AbortPack,
     Relay,
     Finish(Route),
 }
@@ -197,7 +218,7 @@ pub(super) fn send(
     };
     for name in names {
         require_leaf(&name)?;
-        plan.scan(remote, name, 0, &link)?;
+        plan.scan(remote, name, 0, &link, None)?;
     }
     link.frame(&plan)?;
     plan.start(&mut progress, "正在尝试主机直传…");
@@ -209,6 +230,11 @@ pub(super) fn send(
                 check_stop(stop)?;
                 link.frame(&sent.is_ok())?;
             }
+            Request::Pack => {
+                packed::send(remote, &plan, &mut link, &mut progress, report)?;
+            }
+            // A failed unpack can signal abort just after the last block was sent.
+            Request::AbortPack => {}
             Request::Relay => {
                 remote.ensure_connected()?;
                 relay(&plan, &mut progress, report, |node, advance| {
@@ -243,6 +269,8 @@ fn relay(
     report: &mut impl FnMut(Progress),
     mut copy: impl FnMut(&Node, &mut dyn FnMut(u64)) -> Result<()>,
 ) -> Result<()> {
+    progress.bytes = 0;
+    progress.done = 0;
     let mut last = Instant::now() - Duration::from_secs(1);
     for node in &plan.nodes {
         progress.item = format!("本机中转 · {}", node.path);
@@ -289,12 +317,19 @@ pub(super) fn receive(
     let endpoint = Endpoint::from_remote(remote)?;
     plan.start(&mut progress, "正在尝试主机直传…");
     report(progress.clone());
-    for route in [Route::Pull, Route::Push, Route::Relay] {
+    for route in [Route::Pull, Route::Push, Route::Packed, Route::Relay] {
         check_stop(stop)?;
+        if matches!(route, Route::Packed) && !packed::eligible(&plan) {
+            continue;
+        }
         let stage = join(&target, &format!(".sftpier-{}.partial", unique_id()));
         remote.sftp.mkdir(Path::new(&stage), 0o700)?;
         let result = (|| {
-            for node in plan.nodes.iter().filter(|n| n.dir) {
+            for node in plan
+                .nodes
+                .iter()
+                .filter(|n| n.dir && !matches!(route, Route::Packed))
+            {
                 check_stop(stop)?;
                 remote
                     .sftp
@@ -307,6 +342,9 @@ pub(super) fn receive(
                 Route::Push => {
                     link.frame(&Request::Push(endpoint.clone(), stage.clone()))?;
                     link.read::<bool>()?
+                }
+                Route::Packed => {
+                    packed::receive(remote, &plan, &stage, &mut link, &mut progress, report)?
                 }
                 Route::Relay => {
                     link.frame(&Request::Relay)?;
@@ -329,34 +367,30 @@ pub(super) fn receive(
             if !copied {
                 return Ok(false);
             }
-            for node in plan.nodes.iter().rev() {
-                check_stop(stop)?;
-                let dest = join(&stage, &node.path);
-                let path = Path::new(&dest);
-                let stat = match remote.sftp.lstat(path) {
-                    Ok(stat) => stat,
-                    Err(_) if !matches!(route, Route::Relay) => return Ok(false),
-                    Err(e) => return Err(e.into()),
-                };
-                if !(node.dir && stat.is_dir()
-                    || !node.dir && stat.is_file() && stat.size == Some(node.size))
-                {
-                    if !matches!(route, Route::Relay) {
-                        return Ok(false);
-                    }
-                    return Err(failure(format!("目标文件校验失败：{}", node.path)));
+            if matches!(route, Route::Packed) {
+                if !packed::verify(remote, &plan, &stage, stop)? {
+                    return Ok(false);
                 }
-                remote.sftp.setstat(
-                    path,
-                    FileStat {
-                        size: None,
-                        uid: None,
-                        gid: None,
-                        perm: node.mode,
-                        atime: node.modified,
-                        mtime: node.modified,
-                    },
-                )?;
+            } else {
+                for node in plan.nodes.iter().rev() {
+                    check_stop(stop)?;
+                    let dest = join(&stage, &node.path);
+                    let path = Path::new(&dest);
+                    let stat = match remote.sftp.lstat(path) {
+                        Ok(stat) => stat,
+                        Err(_) if !matches!(route, Route::Relay) => return Ok(false),
+                        Err(e) => return Err(e.into()),
+                    };
+                    if !(node.dir && stat.is_dir()
+                        || !node.dir && stat.is_file() && stat.size == Some(node.size))
+                    {
+                        if !matches!(route, Route::Relay) {
+                            return Ok(false);
+                        }
+                        return Err(failure(format!("目标文件校验失败：{}", node.path)));
+                    }
+                    node.restore(remote, path)?;
+                }
             }
             check_stop(stop)?;
             link.available()?;
@@ -386,12 +420,31 @@ pub(super) fn receive(
 enum Route {
     Pull,
     Push,
+    Packed,
     Relay,
+}
+
+impl Node {
+    fn restore(&self, remote: &Remote, path: &Path) -> Result<()> {
+        remote.sftp.setstat(
+            path,
+            FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: self.mode,
+                atime: self.modified,
+                mtime: self.modified,
+            },
+        )?;
+        Ok(())
+    }
 }
 
 impl Route {
     fn label(&self) -> &'static str {
         match self {
+            Self::Packed => "打包中转 · ",
             Self::Relay => "本机中转 · ",
             Self::Pull | Self::Push => "主机直传 · ",
         }
@@ -428,6 +481,13 @@ fn publish(remote: &Remote, plan: &Plan, stage: &str, target: &str) -> Result<()
 #[test]
 #[ignore = "requires project-local loopback SFTP fixture"]
 fn relay_preserves_mixed_selection_and_rolls_back_cancellation() -> Result<()> {
+    check_relay(0)?;
+    check_relay(archive::MIN_FILES - 2)
+}
+
+#[cfg(test)]
+fn check_relay(extra: usize) -> Result<()> {
+    let packed = extra > 0 && std::env::var("SFTPIER_FIXTURE_TAR").as_deref() == Ok("ok");
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(".work")
         .join(unique_id());
@@ -459,6 +519,11 @@ fn relay_preserves_mixed_selection_and_rolls_back_cancellation() -> Result<()> {
         input.write_all(&data)?;
         input.close()?;
     }
+    for i in 0..extra {
+        let mut input = reader.exclusive(&join(&source, &format!("项目/{i}")), 0o600)?;
+        input.write_all(&vec![i as u8; i * 511])?;
+        input.close()?;
+    }
     for attempt in 0..3 {
         let (tx, rx) = crate::drop_target::test_pipe();
         let send = Transfer::Send {
@@ -471,9 +536,11 @@ fn relay_preserves_mixed_selection_and_rolls_back_cancellation() -> Result<()> {
             target: target.clone(),
         };
         let stop = Stop::default();
+        let mut route = None;
         let (sent, received) = std::thread::scope(|scope| {
             let worker = scope.spawn(|| run(&mut reader, send, &Stop::default(), |_| {}));
             let received = run(&mut writer, receive, &stop, |p| {
+                route = p.route;
                 if attempt == 0 && p.bytes > 0 {
                     stop.store(true, Ordering::Relaxed);
                 }
@@ -486,13 +553,25 @@ fn relay_preserves_mixed_selection_and_rolls_back_cancellation() -> Result<()> {
                 assert!(writer.entries(&target)?.0.is_empty());
             }
             1 => {
-                assert_eq!(received?, 4);
-                assert_eq!(sent?, 4);
+                assert_eq!(received?, 4 + extra);
+                assert_eq!(sent?, 4 + extra);
+                let expected = if packed { Route::Packed } else { Route::Relay };
+                assert_eq!(route, Some(expected.label()));
+                assert_eq!(writer.entries(&target)?.0.len(), 2);
             }
             _ => assert!(received.unwrap_err().to_string().contains("已存在")),
         }
     }
     assert!(writer.exists(&join(&target, "项目/空"))?);
+    for i in 0..extra {
+        let path = join(&target, &format!("项目/{i}"));
+        let mut content = Vec::new();
+        writer
+            .sftp
+            .open(Path::new(&path))?
+            .read_to_end(&mut content)?;
+        assert_eq!(content, vec![i as u8; i * 511]);
+    }
     for name in ["项目/nested", "file.bin"] {
         let mut content = Vec::new();
         writer

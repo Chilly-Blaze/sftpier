@@ -8,8 +8,8 @@ use std::{
     io::{BufReader, BufWriter},
 };
 
-const MIN_FILES: usize = 32;
-const BLOCK: usize = 512;
+pub(super) const MIN_FILES: usize = 32;
+pub(super) const BLOCK: usize = 512;
 
 pub(super) fn try_stream(
     remote: &mut Remote,
@@ -91,6 +91,32 @@ fn quoted(platform: Platform, path: &str) -> Result<String> {
     }
 }
 
+pub(super) fn pack(
+    remote: &Remote,
+    directory: &str,
+    names: impl Iterator<Item = impl AsRef<str>>,
+) -> Result<Channel> {
+    let mut args = format!(
+        "--format=ustar -cf - -C {} --",
+        quoted(remote.platform, directory)?
+    );
+    for name in names {
+        args.push(' ');
+        args.push_str(&quoted(remote.platform, name.as_ref())?);
+        if args.len() > 8000 {
+            return Err(failure("打包命令过长。"));
+        }
+    }
+    exec(remote, &args)
+}
+
+pub(super) fn unpack(remote: &Remote, stage: &str) -> Result<Channel> {
+    exec(
+        remote,
+        &format!("-xf - -C {}", quoted(remote.platform, stage)?),
+    )
+}
+
 fn exec(remote: &Remote, args: &str) -> Result<Channel> {
     let mut channel = remote.session.channel_session()?;
     channel.handle_extended_data(ExtendedData::Ignore)?;
@@ -103,7 +129,7 @@ fn exec(remote: &Remote, args: &str) -> Result<Channel> {
     Ok(channel)
 }
 
-fn finish(mut channel: Channel) -> Result<()> {
+pub(super) fn finish(mut channel: Channel) -> Result<()> {
     // Accept only the zero padding at the end of a tar record.
     let mut tail = Vec::new();
     Read::by_ref(&mut channel)
@@ -113,7 +139,7 @@ fn finish(mut channel: Channel) -> Result<()> {
         return Err(failure("打包流尾部异常。"));
     }
     channel.wait_close()?;
-    if channel.exit_status()? != 0 {
+    if channel.exit_status()? != 0 || channel.exit_signal()?.exit_signal.is_some() {
         return Err(failure("远端 tar 执行失败。"));
     }
     Ok(())
@@ -130,10 +156,7 @@ fn upload(
         unreachable!()
     };
     let base = dest.rfind('/').unwrap() + 1;
-    let mut channel = exec(
-        remote,
-        &format!("-xf - -C {}", quoted(remote.platform, stage)?),
-    )?;
+    let mut channel = unpack(remote, stage)?;
     {
         let mut writer = BufWriter::with_capacity(128 * 1024, &mut channel);
         let mut buffer = vec![0; 128 * 1024];
@@ -148,7 +171,13 @@ fn upload(
                 unreachable!()
             };
             let size = item.size();
-            writer.write_all(&header(&path[base..], meta, size)?)?;
+            writer.write_all(&header(
+                &path[base..],
+                meta.is_dir(),
+                size,
+                mode(meta),
+                timestamp(meta.modified()).unwrap_or_default(),
+            )?)?;
             if !meta.is_dir() {
                 let mut file = File::open(local)?;
                 copy_exact(&mut file, &mut writer, size, &mut buffer, stop, advance)?;
@@ -189,11 +218,10 @@ fn download(
         unreachable!()
     };
     let base = source.rfind('/').unwrap() + 1;
-    let directory = quoted(remote.platform, parent(source, remote.platform))?;
-    let name = quoted(remote.platform, &source[base..])?;
-    let mut channel = exec(
+    let mut channel = pack(
         remote,
-        &format!("--format=ustar -cf - -C {directory} -- {name}"),
+        parent(source, remote.platform),
+        std::iter::once(&source[base..]),
     )?;
     let mut reader = BufReader::with_capacity(128 * 1024, &mut channel);
     // Only paths validated by the SFTP scan may be materialized. Never extract
@@ -210,7 +238,7 @@ fn download(
     while !expected.is_empty() {
         check_stop(stop)?;
         reader.read_exact(&mut block)?;
-        let (name, dir, size) = parse_header(&block)?;
+        let (name, dir, size, _) = parse_header(&block)?;
         let item = expected
             .remove(name.as_str())
             .ok_or_else(|| failure("打包流包含未知条目。"))?;
@@ -226,11 +254,7 @@ fn download(
             reader.read_exact(&mut block[..padding(size)])?;
         }
     }
-    reader.read_exact(&mut block)?;
-    if block != [0; BLOCK] || reader.buffer().iter().any(|b| *b != 0) {
-        return Err(failure("打包流未正常结束。"));
-    }
-    drop(reader);
+    check_end(reader)?;
     finish(channel)?;
     for item in plan.iter().rev() {
         check_stop(stop)?;
@@ -272,7 +296,16 @@ fn copy_exact(
     Ok(())
 }
 
-fn padding(size: u64) -> usize {
+pub(super) fn check_end(mut reader: BufReader<&mut Channel>) -> Result<()> {
+    let mut block = [0; BLOCK * 2];
+    reader.read_exact(&mut block)?;
+    if block != [0; BLOCK * 2] || reader.buffer().iter().any(|b| *b != 0) {
+        return Err(failure("打包流未正常结束。"));
+    }
+    Ok(())
+}
+
+pub(super) fn padding(size: u64) -> usize {
     (BLOCK - size as usize % BLOCK) % BLOCK
 }
 
@@ -285,7 +318,13 @@ fn checksum(block: &[u8; BLOCK]) -> u64 {
         + 8 * 32
 }
 
-fn header(path: &str, meta: &fs::Metadata, size: u64) -> Result<[u8; BLOCK]> {
+pub(super) fn header(
+    path: &str,
+    dir: bool,
+    size: u64,
+    mode: u32,
+    modified: u64,
+) -> Result<[u8; BLOCK]> {
     let mut block = [0; BLOCK];
     let name = if path.len() <= 100 {
         path
@@ -299,23 +338,22 @@ fn header(path: &str, meta: &fs::Metadata, size: u64) -> Result<[u8; BLOCK]> {
         &path[split + 1..]
     };
     block[..name.len()].copy_from_slice(name.as_bytes());
-    let modified = timestamp(meta.modified()).unwrap_or_default();
     if size >= 1 << 33 || modified >= 1 << 33 {
         return Err(failure("超出 USTAR 限制。"));
     }
-    block[100..107].copy_from_slice(format!("{:07o}", mode(meta)).as_bytes());
+    block[100..107].copy_from_slice(format!("{:07o}", mode & 0o777).as_bytes());
     block[108..115].fill(b'0');
     block[116..123].fill(b'0');
     block[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
     block[136..147].copy_from_slice(format!("{modified:011o}").as_bytes());
-    block[156] = if meta.is_dir() { b'5' } else { b'0' };
+    block[156] = if dir { b'5' } else { b'0' };
     block[257..265].copy_from_slice(b"ustar\x0000");
     let sum = checksum(&block);
     block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
     Ok(block)
 }
 
-fn parse_header(block: &[u8; BLOCK]) -> Result<(String, bool, u64)> {
+pub(super) fn parse_header(block: &[u8; BLOCK]) -> Result<(String, bool, u64, u64)> {
     fn field(bytes: &[u8]) -> Result<&str> {
         Ok(std::str::from_utf8(
             bytes.split(|b| *b == 0).next().unwrap(),
@@ -335,5 +373,10 @@ fn parse_header(block: &[u8; BLOCK]) -> Result<(String, bool, u64)> {
     } else {
         join(prefix, name)
     };
-    Ok((name, block[156] == b'5', octal(&block[124..136])?))
+    Ok((
+        name,
+        block[156] == b'5',
+        octal(&block[124..136])?,
+        octal(&block[136..148])?,
+    ))
 }

@@ -38,12 +38,13 @@ class Login(paramiko.ServerInterface):
                         if self.tar == "fail":
                             return
                     stream.read()
-            elif (args[:4] == ["--format=ustar", "-cf", "-", "-C"] and len(args) == 7
-                  and args[5] == "--" and Path(args[6]).name == args[6]):
-                src = files.local(args[4] + "/" + args[6])
+            elif (args[:4] == ["--format=ustar", "-cf", "-", "-C"] and len(args) >= 7
+                  and args[5] == "--" and all(name not in ("", ".", "..")
+                      and Path(name).name == name for name in args[6:])):
                 with channel.makefile("wb") as stream, tarfile.open(
                         fileobj=stream, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
-                    tar.add(src, arcname=args[6])
+                    for name in args[6:]:
+                        tar.add(files.local(args[4] + "/" + name), arcname=name)
             else:
                 return
             status = int(self.tar == "fail")
