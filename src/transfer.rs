@@ -13,10 +13,20 @@ use std::{
 };
 
 mod archive;
+pub mod peer;
 
 pub type Stop = Arc<AtomicBool>;
 
 pub enum Transfer {
+    Send {
+        pipe: File,
+        source: String,
+        names: Vec<String>,
+    },
+    Receive {
+        pipe: File,
+        target: String,
+    },
     Upload {
         paths: Vec<PathBuf>,
         target: String,
@@ -30,6 +40,7 @@ pub enum Transfer {
 
 #[derive(Clone)]
 pub struct Progress {
+    pub route: Option<&'static str>,
     pub item: String,
     pub bytes: u64,
     pub total: u64,
@@ -91,6 +102,7 @@ pub fn run(
     mut report: impl FnMut(Progress),
 ) -> Result<usize> {
     let mut progress = Progress {
+        route: None,
         item: "正在扫描文件和目录…".into(),
         bytes: 0,
         total: 0,
@@ -101,6 +113,16 @@ pub fn run(
     let mut plan = Vec::new();
     let mut ends = Vec::new();
     match transfer {
+        Transfer::Send {
+            pipe,
+            source,
+            names,
+        } => {
+            return peer::send(remote, pipe, source, names, stop, progress, &mut report);
+        }
+        Transfer::Receive { pipe, target } => {
+            return peer::receive(remote, pipe, target, stop, progress, &mut report);
+        }
         Transfer::Upload { paths, target } => {
             for local in paths {
                 let leaf = local
@@ -479,7 +501,7 @@ pub fn stream(
     input: &mut impl Read,
     output: &mut impl Write,
     stop: &Stop,
-    progress: &mut impl FnMut(u64),
+    progress: &mut (impl FnMut(u64) + ?Sized),
 ) -> Result<()> {
     let mut buffer = vec![0u8; 128 * 1024];
     loop {

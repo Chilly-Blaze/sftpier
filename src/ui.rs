@@ -757,7 +757,11 @@ impl App {
                 if self.dragging_out {
                     self.status("文件已就绪，交由 Windows 复制…", MUTED);
                 } else {
-                    self.status(&format!("传输完成 · {count} 个项目"), STATUS_TEXT_SUCCESS);
+                    let route = self.progress.as_ref().and_then(|p| p.route).unwrap_or("");
+                    self.status(
+                        &format!("传输完成 · {route}{count} 个项目"),
+                        STATUS_TEXT_SUCCESS,
+                    );
                 }
             }
             Event::EditOpened(name) => {
@@ -789,7 +793,8 @@ impl App {
                     self.session = None;
                 }
                 self.selection_changed();
-                let cancelled = message.contains("已取消");
+                let cancelled =
+                    message.contains("已取消") || message.ends_with("另一窗口已中止传输。");
                 self.status(
                     message.lines().next().unwrap_or("连接失败"),
                     if cancelled { MUTED } else { FAILURE },
@@ -845,6 +850,7 @@ impl App {
         self.stop = Some(stop);
         self.busy = true;
         self.progress = Some(Progress {
+            route: None,
             item: "正在扫描…".into(),
             bytes: 0,
             total: 0,
@@ -989,9 +995,9 @@ impl App {
                 self.status,
                 &match drag {
                     Some(Some(index)) => {
-                        format!("释放以上传到 {}", self.entry(index).unwrap().name)
+                        format!("释放以复制到 {}", self.entry(index).unwrap().name)
                     }
-                    Some(None) => "释放以上传到当前目录".into(),
+                    Some(None) => "释放以复制到当前目录".into(),
                     None => self
                         .directory
                         .as_ref()
@@ -1391,10 +1397,12 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
         }
         let args = (app.profiles.base.clone(), dir.path.clone(), entries);
         app.dragging_out = true;
-        app.status("拖到 Windows 文件夹以下载", MUTED);
+        app.status("拖到其他轻栈窗口或 Windows 文件夹", MUTED);
         args
     };
 
+    let names = entries.iter().map(|entry| entry.name.clone()).collect();
+    let peer_source = source.clone();
     let result = drop_target::drag_files(hwnd, move || {
         let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
         let cell = data.as_ref()?;
@@ -1453,8 +1461,20 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
     app.clear_progress();
     if app.status_color != FAILURE {
         match result {
-            Ok(true) => app.status("已交给 Windows 复制", STATUS_TEXT_SUCCESS),
-            Ok(false) => app.status("已取消拖出", MUTED),
+            Ok(drop_target::Outcome::Peer(pipe)) => {
+                app.launch_transfer(
+                    hwnd,
+                    Transfer::Send {
+                        pipe,
+                        source: peer_source,
+                        names,
+                    },
+                );
+            }
+            Ok(drop_target::Outcome::Explorer) => {
+                app.status("已交给 Windows 复制", STATUS_TEXT_SUCCESS)
+            }
+            Ok(drop_target::Outcome::Cancelled) => app.status("已取消拖出", MUTED),
             Err(e) => app.status(&format!("拖出失败：{e}"), FAILURE),
         }
     }
@@ -1732,14 +1752,15 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     let target = selected
                         .map(|i| remote::join(&dir.path, &app.entry(i).unwrap().name))
                         .unwrap_or_else(|| dir.path.clone());
-                    app.launch_transfer(
-                        hwnd,
-                        Transfer::Upload {
+                    let transfer = match drop.peer.take() {
+                        Some(pipe) => Transfer::Receive { pipe, target },
+                        None => Transfer::Upload {
                             paths: std::mem::take(&mut drop.paths),
                             target,
                         },
-                    );
-                    return 1;
+                    };
+                    app.launch_transfer(hwnd, transfer);
+                    return app.busy as isize;
                 }
             }
             WM_CONTEXTMENU if wp as HWND == app.list => {

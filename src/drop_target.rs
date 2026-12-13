@@ -3,7 +3,13 @@
 use std::{
     cell::{Cell, RefCell},
     ffi::{OsString, c_void},
+    fs::{File, OpenOptions},
+    io,
     os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::Path,
     path::PathBuf,
     ptr::null_mut,
@@ -11,8 +17,20 @@ use std::{
 use windows_sys::{
     Win32::{
         Foundation::*,
-        System::{Com::*, Memory::*, Ole::*},
-        UI::{Shell::*, WindowsAndMessaging::SendMessageW},
+        Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
+        Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
+        },
+        System::{
+            Com::*, DataExchange::RegisterClipboardFormatW, Memory::*, Ole::*, Pipes::*,
+            Threading::*,
+        },
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            Shell::*,
+            WindowsAndMessaging::SendMessageW,
+        },
     },
     core::{BOOL, GUID, HRESULT},
 };
@@ -24,6 +42,121 @@ pub const LEAVE: u32 = 0x8000 + 43;
 pub struct Files {
     pub point: POINT,
     pub paths: Vec<PathBuf>,
+    pub peer: Option<File>,
+}
+
+// Only a random, single-drag pipe identifier travels through OLE. Both ends
+// verify the process behind the pipe before exchanging any transfer data.
+struct Offer {
+    id: u128,
+    pipe: File,
+}
+
+fn pipe_name(id: u128) -> String {
+    format!(r"\\.\pipe\SftPier-{id:032x}")
+}
+
+unsafe fn check_process(pipe: &File, server: bool) -> io::Result<()> {
+    let mut pid = 0;
+    let query = if server {
+        GetNamedPipeServerProcessId
+    } else {
+        GetNamedPipeClientProcessId
+    };
+    if query(pipe.as_raw_handle(), &mut pid) == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = OwnedHandle::from_raw_handle(process);
+    let mut path = vec![0; 32768];
+    let mut len = path.len() as u32;
+    if QueryFullProcessImageNameW(
+        process.as_raw_handle(),
+        PROCESS_NAME_WIN32,
+        path.as_mut_ptr(),
+        &mut len,
+    ) == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == std::process::id()
+        || OsString::from_wide(&path[..len as usize]) != std::env::current_exe()?
+    {
+        return Err(io::Error::other("请使用同一轻栈程序打开另一个窗口。"));
+    }
+    Ok(())
+}
+
+impl Offer {
+    unsafe fn create() -> io::Result<Self> {
+        let mut bytes = [0; 16];
+        if BCryptGenRandom(
+            null_mut(),
+            bytes.as_mut_ptr(),
+            16,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        ) < 0
+        {
+            return Err(io::Error::other("无法创建拖放标识。"));
+        }
+        let id = u128::from_le_bytes(bytes);
+        let handle = CreateNamedPipeW(
+            crate::win::wide(&pipe_name(id)).as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            256 * 1024,
+            4096,
+            0,
+            std::ptr::null(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            id,
+            pipe: File::from_raw_handle(handle),
+        })
+    }
+
+    unsafe fn accept(handle: HGLOBAL) -> io::Result<File> {
+        if GlobalSize(handle) < 16 {
+            return Err(io::Error::other("无效的拖放标识。"));
+        }
+        let data = GlobalLock(handle);
+        if data.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let id = data.cast::<u128>().read_unaligned();
+        GlobalUnlock(handle);
+        let pipe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(pipe_name(id))?;
+        check_process(&pipe, true)?;
+        Ok(pipe)
+    }
+}
+
+pub enum Outcome {
+    Cancelled,
+    Explorer,
+    Peer(File),
+}
+
+#[cfg(test)]
+pub fn test_pipe() -> (File, File) {
+    let offer = unsafe { Offer::create().unwrap() };
+    let client = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_name(offer.id))
+        .unwrap();
+    (offer.pipe, client)
 }
 
 type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -49,6 +182,8 @@ struct Data {
 #[repr(C)]
 struct Outgoing {
     vtable: *const OutgoingVtable,
+    peer_id: u128,
+    requested_peer: Cell<bool>,
     references: Cell<u32>,
     staged: RefCell<Option<Option<Staged>>>,
     prepare: Box<dyn Fn() -> Option<Staged>>,
@@ -85,9 +220,12 @@ impl Drop for Staged {
 pub unsafe fn drag_files(
     owner: HWND,
     prepare: impl Fn() -> Option<Staged> + 'static,
-) -> std::io::Result<bool> {
+) -> io::Result<Outcome> {
+    let offer = Offer::create()?;
     let object = Box::into_raw(Box::new(Outgoing {
         vtable: &OUTGOING,
+        peer_id: offer.id,
+        requested_peer: false.into(),
         references: 1.into(),
         staged: RefCell::new(None),
         prepare: Box::new(prepare),
@@ -100,11 +238,17 @@ pub unsafe fn drag_files(
         DROPEFFECT_COPY,
         &mut effect,
     );
+    let peer = (*object).requested_peer.get();
     release_outgoing(object.cast());
     if hr < 0 {
         Err(std::io::Error::from_raw_os_error(hr))
+    } else if hr != DRAGDROP_S_DROP || effect & DROPEFFECT_COPY == 0 {
+        Ok(Outcome::Cancelled)
+    } else if peer {
+        check_process(&offer.pipe, false)?;
+        Ok(Outcome::Peer(offer.pipe))
     } else {
-        Ok(hr == DRAGDROP_S_DROP && effect & DROPEFFECT_COPY != 0)
+        Ok(Outcome::Explorer)
     }
 }
 
@@ -148,7 +292,7 @@ unsafe extern "system" fn release_outgoing(this: *mut c_void) -> u32 {
 unsafe extern "system" fn query_outgoing_format(_: *mut Data, format: *const FORMATETC) -> HRESULT {
     let requested = &*format;
     let available = file_format();
-    if requested.cfFormat != available.cfFormat {
+    if requested.cfFormat != available.cfFormat && requested.cfFormat != peer_format().cfFormat {
         DV_E_FORMATETC
     } else if requested.dwAspect != available.dwAspect {
         DV_E_DVASPECT
@@ -172,6 +316,29 @@ unsafe extern "system" fn get_outgoing(
     }
     *out = STGMEDIUM::default();
     let object = &*data.cast::<Outgoing>();
+    if (*format).cfFormat == peer_format().cfFormat {
+        let handle = GlobalAlloc(GHND, 16);
+        if handle.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            GlobalFree(handle);
+            return E_OUTOFMEMORY;
+        }
+        ptr.cast::<u128>().write_unaligned(object.peer_id);
+        GlobalUnlock(handle);
+        (*out).tymed = TYMED_HGLOBAL as u32;
+        (*out).u.hGlobal = handle;
+        object.requested_peer.set(true);
+        return S_OK;
+    }
+    // Shell windows can probe CF_HDROP before the user reaches the peer.
+    // Materialize the Explorer copy only after the mouse button is released.
+    if GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
+        const E_PENDING: HRESULT = 0x8000000A_u32 as _;
+        return E_PENDING;
+    }
     let Ok(mut staged) = object.staged.try_borrow_mut() else {
         return E_ABORT;
     };
@@ -284,7 +451,7 @@ unsafe extern "system" fn enum_formats(
 ) -> HRESULT {
     *out = null_mut();
     if direction == DATADIR_GET as u32 {
-        SHCreateStdEnumFmtEtc(1, &file_format(), out)
+        SHCreateStdEnumFmtEtc(2, [file_format(), peer_format()].as_ptr(), out)
     } else {
         E_NOTIMPL
     }
@@ -414,6 +581,16 @@ fn file_format() -> FORMATETC {
     }
 }
 
+fn peer_format() -> FORMATETC {
+    static FORMAT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    FORMATETC {
+        cfFormat: *FORMAT.get_or_init(|| unsafe {
+            RegisterClipboardFormatW(windows_sys::w!("SftPier.Transfer.v1")) as u16
+        }),
+        ..file_format()
+    }
+}
+
 unsafe extern "system" fn enter(
     target: *mut Target,
     data: *mut Data,
@@ -421,9 +598,11 @@ unsafe extern "system" fn enter(
     point: POINT,
     effect: *mut u32,
 ) -> HRESULT {
-    (*target)
-        .accepts
-        .set(!data.is_null() && ((*(*data).vtable).query_get)(data, &file_format()) == S_OK);
+    (*target).accepts.set(
+        !data.is_null()
+            && (((*(*data).vtable).query_get)(data, &peer_format()) == S_OK
+                || ((*(*data).vtable).query_get)(data, &file_format()) == S_OK),
+    );
     over(target, keys, point, effect)
 }
 
@@ -468,25 +647,34 @@ unsafe extern "system" fn drop(
         return S_OK;
     }
     let mut medium = STGMEDIUM::default();
-    if ((*(*data).vtable).get)(data, &file_format(), &mut medium) < 0 {
+    let peer = ((*(*data).vtable).query_get)(data, &peer_format()) == S_OK;
+    let format = if peer { peer_format() } else { file_format() };
+    if ((*(*data).vtable).get)(data, &format, &mut medium) < 0 {
         return S_OK;
     }
-    let paths = if medium.tymed == TYMED_HGLOBAL as u32 {
+    let mut files = Files {
+        paths: Vec::new(),
+        point,
+        peer: None,
+    };
+    if medium.tymed == TYMED_HGLOBAL as u32 && peer {
+        match Offer::accept(medium.u.hGlobal) {
+            Ok(pipe) => files.peer = Some(pipe),
+            Err(e) => crate::win::error((*target).window, &e.to_string()),
+        }
+    } else if medium.tymed == TYMED_HGLOBAL as u32 {
         let handle = medium.u.hGlobal;
-        (0..DragQueryFileW(handle, u32::MAX, null_mut(), 0))
+        files.paths = (0..DragQueryFileW(handle, u32::MAX, null_mut(), 0))
             .filter_map(|i| {
                 let n = DragQueryFileW(handle, i, null_mut(), 0);
                 let mut path = vec![0; n as usize + 1];
                 let actual = DragQueryFileW(handle, i, path.as_mut_ptr(), n + 1);
                 (actual > 0).then(|| PathBuf::from(OsString::from_wide(&path[..actual as usize])))
             })
-            .collect()
-    } else {
-        Vec::new()
-    };
+            .collect();
+    }
     ReleaseStgMedium(&mut medium);
-    let mut files = Files { paths, point };
-    if !files.paths.is_empty()
+    if (files.peer.is_some() || !files.paths.is_empty())
         && SendMessageW((*target).window, DROP, 0, &mut files as *mut Files as isize) != 0
     {
         *effect = DROPEFFECT_COPY;
@@ -553,6 +741,7 @@ mod tests {
                     slot.replace(Some(Files {
                         point: incoming.point,
                         paths: std::mem::take(&mut incoming.paths),
+                        peer: incoming.peer.take(),
                     }))
                 });
                 1

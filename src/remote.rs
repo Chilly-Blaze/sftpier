@@ -91,7 +91,7 @@ pub struct Remote {
     pub(crate) sftp: Sftp,
     pub(crate) session: Session,
     pub(crate) platform: Platform,
-    profile: Profile,
+    pub(crate) profile: Profile,
     base: PathBuf,
 }
 
@@ -122,13 +122,15 @@ impl Remote {
             Ok(_) => Ok(()),
             Err(e) if matches!(e.code(), ErrorCode::SFTP(code) if code != 6 && code != 7) => Ok(()),
             Err(_) => {
+                let platform = self.platform;
                 *self = Self::open(&self.profile, &self.base, false)?;
+                self.platform = platform;
                 Ok(())
             }
         }
     }
 
-    fn browse(&self, path: &str) -> Result<Directory> {
+    fn browse(&mut self, path: &str) -> Result<Directory> {
         let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.sftp.realpath(Path::new(path))
         }))
@@ -160,6 +162,7 @@ impl Remote {
             trimmed.into()
         };
         let (entries, skipped) = self.entries(&path)?;
+        self.platform = platform;
         Ok(Directory {
             path,
             entries,
@@ -551,7 +554,7 @@ impl Worker {
                     return;
                 }
             };
-            let connected = Remote::connect(&profile, &base).and_then(|remote| {
+            let connected = Remote::connect(&profile, &base).and_then(|mut remote| {
                 let directory = remote
                     .browse(&profile.path)
                     .map_err(|e| failure(format!("无法打开默认路径 {}：{e}", profile.path)))?;
@@ -672,7 +675,7 @@ impl Worker {
                             count,
                             directory: remote.browse(&current).ok(),
                         },
-                        Err(e) => Event::Failed(format!("传输：{e}")),
+                        Err(e) => Event::Failed(e.to_string()),
                     },
                     Command::Mutate { directory, action } => {
                         let deleting = matches!(action, Mutation::Delete(_));
