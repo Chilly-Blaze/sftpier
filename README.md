@@ -1,54 +1,188 @@
-# 轻栈 · SftPier
+<p align="center">
+  <img src="./assets/sftpier.svg" width="88" height="88" alt="轻栈图标，粉色落日下的栈桥">
+</p>
 
-轻栈是 Windows x64 原生 SSH/SFTP 客户端。单个可执行文件使用 Win32、DWM 和 Common Controls v6，SSH 与压缩库静态链接。Windows 11 提供粉白标题栏和系统圆角。Windows 10 1607 及以上具备所用基础 API，较旧的 DWM 会沿用系统边框。本项目的桌面验收在 Windows 11 上完成。
+<h1 align="center">轻栈 · SftPier</h1>
+
+<p align="center">
+  <strong>像整理本地文件一样，管理远程服务器。</strong><br>
+  Windows x64 原生 SSH / SFTP 客户端，双击一个 EXE 即可运行。
+</p>
+
+<p align="center">
+  <a href="./media/SftPier-Before-Sunset.mp4?raw=true">
+    <img src="./media/SftPier-poster.jpg" width="760" alt="打开轻栈宣传片《日落之前》，看一封信如何从西岸送到东岸">
+  </a>
+  <br>
+  <strong><a href="./media/SftPier-Before-Sunset.mp4?raw=true">观看《日落之前》</a></strong>
+  &nbsp;·&nbsp; 50 秒 &nbsp;·&nbsp; 1080p &nbsp;·&nbsp;
+  <a href="./media/SftPier-Before-Sunset.mp4">MP4 文件（55 MiB）</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Chilly-Blaze/sftpier/releases">发布版本</a> &nbsp;·&nbsp;
+  <a href="#quick-start">第一次连接</a> &nbsp;·&nbsp;
+  <a href="#files">管理文件</a> &nbsp;·&nbsp;
+  <a href="#transfer">跨主机复制</a> &nbsp;·&nbsp;
+  <a href="#edit">编辑与回传</a> &nbsp;·&nbsp;
+  <a href="#faq">常见问题</a>
+</p>
+
+片中，一封名为 `sunset.txt` 的信从西岸送到了东岸。用轻栈，你也可以把整个项目目录从一台服务器拖到另一台。要改配置文件，双击就能用熟悉的本地编辑器打开，保存后轻栈会把改动传回去。
+
+<a name="quick-start"></a>
+
+## 第一次连接
+
+在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **390 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 用户名和密码登录。
+
+1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
+2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名和密码。
+3. 填写连接后要打开的**远程路径**，点 **保存**，再双击刚保存的连接。
+
+| 主机系统 | 用户名 | 远程路径示例 |
+| --- | --- | --- |
+| Linux | 默认填入 `root`，请换成实际登录账户 | 默认 `/`，也可以填 `/home/studio` |
+| Windows | 填写服务器上的 SSH 用户名 | 默认 `/C:/`，其他盘符可填 `/D:/projects` |
+
+下次打开轻栈，双击连接即可。档案多时，在连接页按 <kbd>Ctrl</kbd> + <kbd>F</kbd>，输入名称、主机或用户名来查找。
+
+<a name="files"></a>
+
+## 管理文件
+
+双击文件夹进入下一级，或在路径栏输入路径后按 <kbd>Enter</kbd>。窗口底部每 5 秒刷新一次 CPU、内存、磁盘占用和开机时长。
+
+| 想做什么 | 怎么操作 |
+| --- | --- |
+| 找文件 | 按 <kbd>Ctrl</kbd> + <kbd>F</kbd>，输入文件名的一部分。<kbd>Enter</kbd> 选中第一个结果，<kbd>Esc</kbd> 关闭筛选。只查当前目录。 |
+| 上传 | 从资源管理器拖入文件或文件夹。松开在文件夹上就上传到该文件夹，松开在空白处就上传到当前目录。 |
+| 下载 | 把选中的项目拖到资源管理器，或右键选 **下载所选**，再指定保存位置。 |
+| 新建或整理 | 右键空白处可 **新建文件**。右键文件可 **重命名** 或 **原地复制**，副本名会加上 `_copy`。 |
+
+> **删除文件夹会同时删除其中的所有内容。** 确认前请核对当前连接、路径和选中的项目。
+
+<a name="transfer"></a>
+
+## 跨主机复制
+
+以片中的“西岸”和“东岸”为例，两台主机各开一个窗口。
+
+1. 在第一个窗口连接“西岸”。再次运行同一个 `sftpier.exe`，在第二个窗口连接“东岸”。
+2. 在“西岸”选中 `sunset.txt`，拖到“东岸”的文件列表。也可以同时选中文件和文件夹。
+3. 在目标文件夹上松开，或在空白处松开以复制到当前目录。进度显示在路径栏上方，任一窗口都可以取消。
+
+**源文件会保留。** 如果目标位置已有同名项目，整批复制会停止。请先处理重名项目，或换一个目标目录再拖放。
+
+<details>
+<summary><strong>两台主机不能互相登录，也能复制吗？</strong></summary>
+
+可以。轻栈优先尝试主机间直传，先由目标主机拉取，再尝试由源主机推送。发起端需要能运行 OpenSSH 的 `sftp`，能访问对端并且已有公钥登录权限。
+
+直传不可用时，轻栈会复用两个窗口的 SSH 连接，通过本机内存中转。两台主机只需允许你的电脑分别登录。中转速度取决于本机的上下行带宽，完成提示会显示实际路线。
+
+</details>
+
+<details>
+<summary><strong>传很多小文件时，如何减少等待？</strong></summary>
+
+直接拖放整个目录即可。上传或下载时，单个所选目录连同子目录包含至少 32 个普通文件，轻栈会优先尝试用 `tar` 打包传输。跨主机中转时，按这次拖放的普通文件总数计算。
+
+如果服务器限制远程命令、缺少 `tar` 或归档格式不兼容，轻栈会自动切回逐文件 SFTP 传输。
+
+</details>
+
+<a name="edit"></a>
+
+## 编辑与回传
+
+双击远程文件，用 Windows 默认应用打开。看到 **正在监视保存** 后就可以编辑。保存时如果内容有变化，轻栈会自动回传。看到 **已回传** 后再关闭文件，轻栈会清理本地工作副本。
+
+如果编辑期间有人改了远程文件，轻栈会暂停回传并提示冲突。想保留双方的改动时，选 **另存为**。
+
+| 选择 | 结果 |
+| --- | --- |
+| **另存为** | 保留远程原件，把你的修改保存为另一个远程文件，之后继续监视新文件。 |
+| **保留本地** | 保留本机副本，停止自动回传，远程文件保持原样。 |
+| **覆盖远端** | 用你的修改替换远程版本。请先确认对方的更改可以舍弃。 |
+
+<a name="faq"></a>
+
+## 常见问题
+
+<details>
+<summary><strong>为什么无法连接，或提示主机密钥已变更？</strong></summary>
+
+先核对地址、端口和登录账户。密码变更后，选中档案点 **编辑**，输入新密码并保存。编辑时密码留空会保留原密码。
+
+轻栈首次连接会记录主机密钥指纹。以后指纹不匹配时会中止连接，请先向服务器管理员核实变更原因。连接空闲时，轻栈每 30 秒发送一次保活消息。文件操作和回传前如发现掉线，会尝试重新连接并核对指纹。传输中断后，请检查目标文件再重试。
+
+</details>
+
+<details>
+<summary><strong>为什么第二个窗口打不开同一个连接？</strong></summary>
+
+同一 Windows 会话中，主机、端口和用户名都相同的连接只能由一个窗口使用。先在原窗口点 **返回连接** 或关闭原窗口，再在另一个窗口连接。
+
+</details>
+
+<details>
+<summary><strong>回传失败，或关闭文件后仍在监视怎么办？</strong></summary>
+
+回传失败时，右键选择 **保留编辑副本**，避免丢失本地修改。轻栈回传需要服务器支持 `posix-rename@openssh.com` 扩展，以便原子替换文件。
+
+部分编辑器会让多个文件共用一个进程。若关闭文件后轻栈仍在监视，请确认已经保存并关闭该文件，再在轻栈的右键菜单中选择 **结束编辑**。
+
+</details>
+
+<details>
+<summary><strong>能浏览文件，为什么看不到主机监控？</strong></summary>
+
+检查连接档案里选择的主机系统。轻栈使用独立的 SSH 连接读取监控数据。Linux 读取 `/proc` 和根分区，Windows 通过 PowerShell 和 CIM 查询系统盘等信息。服务器限制远程命令时，仍可使用 SFTP 管理文件。
+
+</details>
+
+<details>
+<summary><strong>连接存在哪里？怎么备份或从旧版升级？</strong></summary>
+
+在资源管理器地址栏输入 `%LOCALAPPDATA%\SftPier-data`。同一 Windows 用户的各个窗口共享这份数据，移动或重命名 EXE 不会改变存储位置。
+
+- **备份**时请同时保存 `connections.json` 和 `known-hosts.json`。保存的密码由 Windows DPAPI 保护，换电脑或用户后需要重新输入。
+- **从旧版升级**时先关闭旧版，把新版 EXE 放在原来的 `SftPier-data` 文件夹旁启动一次。确认连接列表后即可移动 EXE。旧版文件会保留，原有编辑副本仍在旧目录的 `edits` 中。
+- **没有自动导入**时，检查用户数据目录是否已有 `connections.json`。已有档案优先，包括主动清空的列表。主机指纹冲突也会中止导入。
+
+</details>
 
 ## 构建与运行
 
-在项目目录打开 PowerShell 7，使用已安装的稳定版 x64 MSVC Rust、Visual Studio C++ 构建工具和 Windows SDK。
+<details>
+<summary><strong>从源码构建和打包</strong></summary>
+
+准备 PowerShell 7、稳定版 Rust（x64 MSVC）、Visual Studio C++ 构建工具和 Windows SDK。在项目根目录执行以下命令。
 
 ```powershell
 pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 .\target\release\sftpier.exe
 ```
 
-发布构建使用 Windows 10 及以上系统自带的 UCRT，静态链接 VCRuntime。执行 `pwsh -NoProfile -File scripts/package.ps1` 可同时生成原生版和单文件压缩版 `target\dist\sftpier.exe`。首次打包从 UPX 官方 GitHub 发布页下载固定版本到 `.work` 并校验 SHA-256，后续复用本地工具。压缩版启动时在内存中解压。脚本检查压缩完整性和 1,000,000 字节上限后才替换发布文件。
+运行 `pwsh -NoProfile -File scripts/package.ps1` 可同时生成原生版和压缩版 `target\dist\sftpier.exe`。首次打包会把固定版本的 UPX 下载到 `.work` 并校验 SHA-256。脚本会检查压缩完整性和 1,000,000 字节的体积上限。
 
-替换图标时，关闭正在运行的发布版，用新的多尺寸 ICO 覆盖 `assets/sftpier.ico`，再运行 `pwsh -NoProfile -File scripts/package.ps1`。Cargo 会自动重新编译图标资源。两个版本的 EXE 文件和窗口都使用这份 ICO。`assets/sftpier.svg` 是设计源文件，修改 SVG 后需导出 ICO。
+轻栈使用 Win32、DWM 和 Common Controls v6。SSH 与压缩库静态链接。桌面验收在 Windows 11 上完成。替换图标时请将 [SVG 源图](./assets/sftpier.svg) 导出为多尺寸 `assets/sftpier.ico`，关闭正在运行的发布版后重新打包。
 
-## 数据目录与升级
+</details>
 
-轻栈通过 Windows 已知文件夹定位当前用户的 `%LOCALAPPDATA%\SftPier-data`。可将此路径粘贴到资源管理器地址栏。移动、重命名或替换 EXE 后，同一 Windows 用户的各个窗口共享连接档案、主机指纹、编辑工作区和拖放缓存。
+<details>
+<summary><strong>测试与窗口截图</strong></summary>
 
-首次从旧版升级时，请先关闭旧版，将新版 EXE 放在原来的 `SftPier-data` 文件夹旁启动一次。确认连接列表后即可移动 EXE。若已经移动了 EXE，可将它放回原处完成首次启动。旧版文件保留为备份，旧的编辑副本仍在原目录的 `edits` 下。
+`scripts/cargo.ps1` 将依赖缓存、构建输出与临时目录限制在项目内。运行基本测试用 `pwsh -NoProfile -File scripts/cargo.ps1 test --locked`。
 
-- 用户目录尚无 `connections.json` 时，轻栈从当前 EXE 旁导入旧连接和 `known-hosts.json`。主机指纹冲突会中止导入。已保存的用户档案优先，包括主动清空的连接列表。
-- `connections.json` 使用 UTF-8 JSON。配置格式版本 `schema_version` 独立于应用版本。当前为 1，兼容旧版无版本号的 `profiles` 数组结构。缺少系统、端口或路径时分别采用 Linux、22 和当前目录 `.`。编辑时保留同一格式下的未知字段。遇到更高版本或损坏的配置会提示错误并保留原文件。
-- 备份时请一并保存 `connections.json` 和 `known-hosts.json`。密码密文由 Windows DPAPI 绑定到原系统和原用户。首次连接自动记录主机密钥指纹，指纹变化时连接中止。
-
-## 操作
-
-- 可重复启动同一份轻栈。每个窗口连接一个账户，同一 Windows 会话中主机、端口、用户名相同的连接只能由一个窗口使用。返回连接页或关闭窗口后可在其他窗口重新连接。
-- 跨连接复制只通过拖放发起。选中文件、目录或两者的组合，拖到另一轻栈窗口的远程列表，松开在目录行会复制到该目录，松开在空白处会复制到当前目录。目标已有同名项目时整批停止。任一窗口均可取消，完成提示会显示传输路线。
-- 轻栈先让目标主机拉取，再尝试从源主机推送。直传需要发起端可执行 OpenSSH `sftp`、能访问对端并已具备公钥登录权限。轻栈用已连接会话的主机公钥校验对端，Windows 发起端会在远端用户主目录临时写入该公钥。
-- 两台主机无法互登时，轻栈自动复用两个窗口各自的 SSH 会话，通过本机内存中转。两端只需接受本机登录，密码和私钥留在本机。一次拖放合计至少 32 个普通文件时，轻栈尝试在源端用 `tar` 打包，在本机按清单校验并重建归档流，再由目标端解包到暂存目录。校验通过后才移到目标位置。任一端禁用命令、缺少 `tar` 或格式不兼容时，自动回退到逐文件 SFTP。中转速度受本机上下行带宽限制。
-
-- 新建连接时选择主机系统。Linux 默认使用 `root` 和 `/`。Windows 请输入实际 SSH 用户名，远程路径默认为 `/C:/`，可改为其他盘符。保存密码后可双击档案直连。远程页可双击目录，或在路径栏输入路径后按 Enter。
-- 在远程页按 `Ctrl+F` 或右键选择“筛选当前目录”，按文件名实时筛选。`Enter` 选中首个结果，`Esc` 关闭筛选，切换目录时自动清空。连接管理页按 `Ctrl+F` 可定位到档案搜索框。
-- 连接空闲时每 30 秒发送 SSH 保活。文件操作和编辑回传前先检查连接，掉线时按原档案重新连接并核对主机密钥。操作过程中断时请核对目标状态后重试。
-- 在远程列表空白处右键可新建文件或选取文件上传。右键项目可打开、重命名、原地复制、下载和删除。删除需要确认，删除目录时会递归删除其中的内容。副本使用 `_copy` 和数字后缀。
-- 从资源管理器拖入文件或文件夹可上传到当前目录或指针所在的目录。选中的远程文件和文件夹可以一起拖到资源管理器的目标目录，由 Windows 执行复制和处理同名冲突。拖放暂存使用应用数据目录，普通“下载所选”可从菜单打开目录选择器。下载保留目录层级、时间戳和文件只读属性。
-- 每个选中的目录递归包含至少 32 个普通文件时，上传和下载会优先通过 SSH 执行远端 `tar` 流式传输。远端禁止执行命令、缺少 `tar` 或打包格式不兼容时，自动切回逐文件 SFTP。传输进度显示在路径栏上方，完成后自动收起。
-- 用右键菜单或双击打开普通文本、文档或图像文件。保存产生内容变化时回传，关闭后清理本地工作副本。回传前检查远端修改时间和大小，在替换前复核内容。发生冲突时可选“覆盖远端”“另存为”或“保留本地”。另存后继续监视新文件，保留本地会结束监视。回传使用服务器的 `posix-rename@openssh.com` 扩展原子替换文件。回传失败时，可从右键菜单选择“保留编辑副本”。部分复用进程的编辑器需要在关闭文件后使用右键菜单里的“结束编辑”。
-- 远程页底部每 5 秒刷新 CPU、内存、磁盘占用和开机时长。Linux 读取 `/proc` 和根分区，Windows 使用 PowerShell/CIM 查询主机与系统盘。请选择连接档案对应的主机系统。采样通过独立的 SSH 连接执行只读查询，服务器限制远程命令时，文件操作照常可用。
-
-## 验收与回滚
-
-`scripts/cargo.ps1` 将 Cargo 缓存、构建输出和临时目录限制在项目中。基本测试可用 `pwsh -NoProfile -File scripts/cargo.ps1 test --locked` 运行。回环验收使用 `scripts/sftp-fixture.py`，需要项目内单独准备的 Python 和 Paramiko。测试服务只监听 `127.0.0.1`。
+回环测试需要项目内的 Python 和 Paramiko。先在单独的终端启动仅监听 `127.0.0.1` 的测试服务。
 
 ```powershell
-# 使用另一个终端运行，fixture 目录必须位于项目内
 .\.work\python\python.exe -B scripts/sftp-fixture.py .work/fixture
 ```
+
+再在项目根目录运行测试和截图脚本。截图与控件坐标保存在 `.verify`。
 
 ```powershell
 $env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture/port
@@ -57,8 +191,6 @@ pwsh -NoProfile -File scripts/capture.ps1 -Stage check
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT
 ```
 
-启动测试服务时追加 `--monitor` 可生成两种平台的监控样例。在轻栈里将远程路径设为 `/`，切换主机系统可查看不同回包。
+启动测试服务时加 `--monitor` 可生成主机监控样例。加 `--tar ok` 或 `--tar fail` 可分别模拟打包成功或中途失败，运行测试前请把 `$env:SFTPIER_FIXTURE_TAR` 设为对应的 `ok` 或 `fail`，默认值为 `off`。
 
-测试服务可追加 `--tar ok` 或 `--tar fail` 模拟流式传输成功或中途失败，运行测试前将 `$env:SFTPIER_FIXTURE_TAR` 分别设为 `ok` 或 `fail`。默认关闭 tar 模拟，对应 `off`。
-
-截图和可见控件坐标位于 `.verify`。使用 `git log --oneline` 查看每次变更的提交哈希和说明。需要回滚单笔变更时，可在当前分支用 `git revert <commit>` 保留历史。
+</details>
