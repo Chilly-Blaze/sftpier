@@ -1,8 +1,10 @@
 //! Stream the common USTAR subset directly over an SSH exec channel. Unsupported
 //! records (links, extensions, oversized names) return to the regular SFTP plan.
+use super::exec::Exec;
 use super::*;
 use crate::{config::Platform, editor::unique_id, remote::parent};
-use ssh2::{Channel, ExtendedData, RenameFlags};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ssh2::RenameFlags;
 use std::{
     collections::BTreeMap,
     io::{BufReader, BufWriter},
@@ -24,24 +26,36 @@ pub(super) fn try_stream(
     let before = progress.clone();
     progress.item = format!("打包传输 · {}", plan[0].name());
     report(progress.clone());
-    let mut last = Instant::now() - Duration::from_secs(1);
-    let mut advance = |bytes| update(bytes, progress, &mut last, report);
     let stage = format!(".sftpier-{}.partial", unique_id());
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut advance = |bytes, done| {
+        progress.done += done;
+        update(bytes, progress, &mut last, report);
+    };
     let result = match &plan[0] {
         Item::Upload { remote: dest, .. } => {
             if remote.exists(dest)? {
                 return Err(failure(format!("目标已存在：{dest}")));
             }
             let stage = join(parent(dest, remote.platform), &stage);
-            if remote.sftp.mkdir(Path::new(&stage), 0o700).is_err() {
-                remote.ensure_connected()?;
-                return Ok(false);
-            }
-            let sent = upload(remote, plan, &stage, stop, &mut advance);
-            if sent.is_err() {
-                remote.ensure_connected()?;
-                remote.delete_tree(&stage, 0)?;
+            remote.sftp.mkdir(Path::new(&stage), 0o700)?;
+            let sent = with_position(upload(remote, plan, &stage, stop, &mut advance), progress);
+            if let Err(e) = &sent {
+                clean_remote(remote, &stage, stop, e.as_ref(), progress, report)?;
             } else {
+                let publish = check_stop(stop).and_then(|()| {
+                    let name = dest.rsplit('/').next().unwrap();
+                    remote.sftp.rename(
+                        Path::new(&join(&stage, name)),
+                        Path::new(dest),
+                        Some(RenameFlags::empty()),
+                    )?;
+                    Ok(())
+                });
+                if let Err(e) = publish {
+                    clean_remote(remote, &stage, stop, e.as_ref(), progress, report)?;
+                    return Err(e);
+                }
                 // After publication a failed cleanup must never cause a second upload.
                 let _ = remote.sftp.rmdir(Path::new(&stage));
             }
@@ -50,27 +64,151 @@ pub(super) fn try_stream(
         Item::Download { local, .. } => {
             let stage = local.with_file_name(stage);
             fs::create_dir(&stage)?;
-            let received = download(remote, plan, &stage, stop, &mut advance);
+            let received =
+                with_position(download(remote, plan, &stage, stop, &mut advance), progress);
+            let publish = if received.is_ok() {
+                check_stop(stop).and_then(|()| {
+                    fs::rename(stage.join(local.file_name().unwrap()), local)?;
+                    Ok(())
+                })
+            } else {
+                Ok(())
+            };
             remove_staging(&stage);
-            if stage.try_exists()? {
-                return Err(failure(format!("无法清理暂存目录：{}", stage.display())));
+            if let Err(e) = received.as_ref().and(publish.as_ref())
+                && stage.try_exists().unwrap_or(true)
+            {
+                return Err(failure(format!("{e}\n本地暂存目录：{}", stage.display())));
             }
+            publish?;
             received
         }
     };
-    if let Err(_error) = result {
-        #[cfg(test)]
-        eprintln!("tar fallback: {_error}");
+    if let Err(error) = result {
         check_stop(stop)?;
-        remote.ensure_connected()?;
+        remote
+            .ensure_connected_if(|| check_stop(stop))
+            .map_err(|e| failure(format!("{error}\n重新连接失败：{e}")))?;
+        stop.bind(remote)?;
         *progress = before;
-        progress.item = "切换到 SFTP 传输…".into();
-        report(progress.clone());
+        fallback(progress, report, error.as_ref());
         return Ok(false);
     }
-    progress.done += plan.len();
     report(progress.clone());
     Ok(true)
+}
+
+pub(super) fn fallback(
+    progress: &mut Progress,
+    report: &mut impl FnMut(Progress),
+    error: &dyn std::error::Error,
+) {
+    progress.item = "打包失败，改用 SFTP".into();
+    progress.detail = Some(format!("打包传输失败：{error}"));
+    report(progress.clone());
+}
+
+pub(super) fn with_position<T>(result: Result<T>, progress: &Progress) -> Result<T> {
+    result.map_err(|e| {
+        if e.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        {
+            failure(format!(
+                "{e}\n已传 {} / {} 字节。",
+                progress.bytes, progress.total
+            ))
+        } else {
+            e
+        }
+    })
+}
+
+pub(super) fn clean_remote(
+    remote: &Remote,
+    stage: &str,
+    stop: &Stop,
+    cause: &dyn std::error::Error,
+    progress: &mut Progress,
+    report: &mut impl FnMut(Progress),
+) -> Result<()> {
+    if stop.forced() || remote.interrupted() {
+        return Err(leftover(cause, stage, "连接已中断，无法确认远端清理结果"));
+    }
+    progress.item = "正在清理暂存…".into();
+    let previous_detail = progress.detail.replace(cause.to_string());
+    progress.cleaning = true;
+    report(progress.clone());
+    let was_cancelled = stop.cancelled();
+    let result = (|| {
+        if stage.rsplit('/').next().is_some_and(is_stage_name) {
+            let cleanup = (|| {
+                let command = match remote.platform {
+                    Platform::Linux => format!("rm -rf -- {}", quoted(remote.platform, stage)?),
+                    Platform::Windows => {
+                        let path = stage.strip_prefix('/').unwrap_or(stage).replace('\'', "''");
+                        let script = format!(
+                            "$ErrorActionPreference='Stop'; Remove-Item -LiteralPath '{path}' -Recurse -Force"
+                        );
+                        let encoded = STANDARD.encode(
+                            script
+                                .encode_utf16()
+                                .flat_map(u16::to_le_bytes)
+                                .collect::<Vec<_>>(),
+                        );
+                        format!(
+                            "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"
+                        )
+                    }
+                };
+                let mut channel = Exec::open_cleanup(remote, stop, &command)?;
+                let mut output = [0; 512];
+                while channel.read(&mut output)? != 0 {}
+                channel.close("rm")
+            })();
+            if cleanup.is_ok() {
+                return Ok(());
+            }
+            if remote.interrupted() || stop.forced() || (!was_cancelled && stop.cancelled()) {
+                return cleanup;
+            }
+        }
+        // Without shell access, limit the SFTP cleanup and check cancellation
+        // between requests.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let previous = remote.session.timeout();
+        remote.session.set_timeout(1000);
+        let result = remote.delete_tree_checked(stage, 0, &mut || {
+            if stop.forced() || (!was_cancelled && stop.cancelled()) {
+                return Err(failure("暂存清理已取消。"));
+            }
+            if Instant::now() >= deadline {
+                return Err(failure("SFTP 暂存清理超时。"));
+            }
+            Ok(())
+        });
+        remote.session.set_timeout(previous);
+        if result.is_err() && (stop.forced() || Instant::now() >= deadline) {
+            remote.interrupt();
+        }
+        result
+    })();
+    progress.cleaning = false;
+    progress.detail = previous_detail;
+    result.map_err(|e| leftover(cause, stage, &e.to_string()))
+}
+
+fn is_stage_name(name: &str) -> bool {
+    name.strip_prefix(".sftpier-")
+        .and_then(|id| id.strip_suffix(".partial"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+}
+
+pub(super) fn leftover(
+    cause: &dyn std::error::Error,
+    stage: &str,
+    why: &str,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    failure(format!("{cause}\n{why}。远端暂存可能保留：\n{stage}"))
 }
 
 fn quoted(platform: Platform, path: &str) -> Result<String> {
@@ -91,11 +229,12 @@ fn quoted(platform: Platform, path: &str) -> Result<String> {
     }
 }
 
-pub(super) fn pack(
-    remote: &Remote,
+pub(super) fn pack<'a>(
+    remote: &'a Remote,
+    stop: &'a Stop,
     directory: &str,
     names: impl Iterator<Item = impl AsRef<str>>,
-) -> Result<Channel> {
+) -> Result<Exec<'a>> {
     let mut args = format!(
         "--format=ustar -cf - -C {} --",
         quoted(remote.platform, directory)?
@@ -107,29 +246,29 @@ pub(super) fn pack(
             return Err(failure("打包命令过长。"));
         }
     }
-    exec(remote, &args)
+    exec(remote, stop, &args)
 }
 
-pub(super) fn unpack(remote: &Remote, stage: &str) -> Result<Channel> {
-    exec(
+pub(super) fn unpack<'a>(remote: &'a Remote, stop: &'a Stop, stage: &str) -> Result<Exec<'a>> {
+    let mut channel = exec(
         remote,
+        stop,
         &format!("-xf - -C {}", quoted(remote.platform, stage)?),
-    )
+    )?;
+    channel.require_process_exit();
+    Ok(channel)
 }
 
-fn exec(remote: &Remote, args: &str) -> Result<Channel> {
-    let mut channel = remote.session.channel_session()?;
-    channel.handle_extended_data(ExtendedData::Ignore)?;
+fn exec<'a>(remote: &'a Remote, stop: &'a Stop, args: &str) -> Result<Exec<'a>> {
     let tar = if remote.platform == Platform::Windows {
         "tar.exe"
     } else {
         "tar"
     };
-    channel.exec(&format!("{tar} {args}"))?;
-    Ok(channel)
+    Exec::open(remote, stop, &format!("{tar} {args}"))
 }
 
-pub(super) fn finish(mut channel: Channel) -> Result<()> {
+pub(super) fn finish(mut channel: Exec<'_>) -> Result<()> {
     // Accept only the zero padding at the end of a tar record.
     let mut tail = Vec::new();
     Read::by_ref(&mut channel)
@@ -138,11 +277,7 @@ pub(super) fn finish(mut channel: Channel) -> Result<()> {
     if tail.len() > 65536 || tail.iter().any(|b| *b != 0) {
         return Err(failure("打包流尾部异常。"));
     }
-    channel.wait_close()?;
-    if channel.exit_status()? != 0 || channel.exit_signal()?.exit_signal.is_some() {
-        return Err(failure("远端 tar 执行失败。"));
-    }
-    Ok(())
+    channel.close("tar")
 }
 
 fn upload(
@@ -150,15 +285,15 @@ fn upload(
     plan: &[Item],
     stage: &str,
     stop: &Stop,
-    advance: &mut impl FnMut(u64),
+    advance: &mut impl FnMut(u64, usize),
 ) -> Result<()> {
     let Item::Upload { remote: dest, .. } = &plan[0] else {
         unreachable!()
     };
     let base = dest.rfind('/').unwrap() + 1;
-    let mut channel = unpack(remote, stage)?;
-    {
-        let mut writer = BufWriter::with_capacity(128 * 1024, &mut channel);
+    let mut channel = unpack(remote, stop, stage)?;
+    let mut writer = BufWriter::with_capacity(128 * 1024, &mut channel);
+    let sent = (|| {
         let mut buffer = vec![0; 128 * 1024];
         for item in plan {
             check_stop(stop)?;
@@ -180,26 +315,27 @@ fn upload(
             )?)?;
             if !meta.is_dir() {
                 let mut file = File::open(local)?;
-                copy_exact(&mut file, &mut writer, size, &mut buffer, stop, advance)?;
+                copy_exact(&mut file, &mut writer, size, &mut buffer, stop, &mut |n| {
+                    advance(n, 0)
+                })?;
                 if file.read(&mut buffer[..1])? != 0 {
                     return Err(failure("本地文件大小发生变化。"));
                 }
                 writer.write_all(&[0; BLOCK][..padding(size)])?;
             }
+            advance(0, 1);
         }
         writer.write_all(&[0; BLOCK * 2])?;
         writer.flush()?;
+        Ok(())
+    })();
+    // Drop must not retry buffered writes after an error or cancellation.
+    let _ = writer.into_parts();
+    if let Err(e) = sent {
+        channel.abort_input();
+        return Err(e);
     }
-    channel.send_eof()?;
-    finish(channel)?;
-    check_stop(stop)?;
-    let from = join(stage, &dest[base..]);
-    remote.sftp.rename(
-        Path::new(&from),
-        Path::new(dest),
-        Some(RenameFlags::empty()),
-    )?;
-    Ok(())
+    channel.finish_input("tar")
 }
 
 fn download(
@@ -207,7 +343,7 @@ fn download(
     plan: &[Item],
     stage: &Path,
     stop: &Stop,
-    advance: &mut impl FnMut(u64),
+    advance: &mut impl FnMut(u64, usize),
 ) -> Result<()> {
     let Item::Download {
         remote: source,
@@ -220,6 +356,7 @@ fn download(
     let base = source.rfind('/').unwrap() + 1;
     let mut channel = pack(
         remote,
+        stop,
         parent(source, remote.platform),
         std::iter::once(&source[base..]),
     )?;
@@ -250,9 +387,12 @@ fn download(
             fs::create_dir(path)?;
         } else {
             let mut file = File::create_new(path)?;
-            copy_exact(&mut reader, &mut file, size, &mut buffer, stop, advance)?;
+            copy_exact(&mut reader, &mut file, size, &mut buffer, stop, &mut |n| {
+                advance(n, 0)
+            })?;
             reader.read_exact(&mut block[..padding(size)])?;
         }
+        advance(0, 1);
     }
     check_end(reader)?;
     finish(channel)?;
@@ -266,8 +406,6 @@ fn download(
             stat,
         )?;
     }
-    check_stop(stop)?;
-    fs::rename(stage.join(local.file_name().unwrap()), local)?;
     Ok(())
 }
 
@@ -296,7 +434,7 @@ fn copy_exact(
     Ok(())
 }
 
-pub(super) fn check_end(mut reader: BufReader<&mut Channel>) -> Result<()> {
+pub(super) fn check_end(mut reader: BufReader<&mut Exec<'_>>) -> Result<()> {
     let mut block = [0; BLOCK * 2];
     reader.read_exact(&mut block)?;
     if block != [0; BLOCK * 2] || reader.buffer().iter().any(|b| *b != 0) {

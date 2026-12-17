@@ -11,7 +11,7 @@ use crate::{
     drop_target,
     transfer::{Progress, Stop, Transfer},
 };
-use std::{cell::RefCell, path::PathBuf, sync::atomic::Ordering};
+use std::{cell::RefCell, path::PathBuf};
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -43,6 +43,8 @@ const OPEN: u16 = 121;
 const END_EDIT: u16 = 122;
 const REMOVE: u16 = 123;
 const OPEN_FOLDER: u16 = 124;
+const FORCE_TRANSFER: u16 = 125;
+const TRANSFER_DETAIL: u16 = 126;
 const MONITOR: u16 = 130;
 const FIND: u16 = 131;
 const FILTER: u16 = 132;
@@ -85,6 +87,8 @@ struct App {
     busy: bool,
     registration: Option<drop_target::Registration>,
     progress: Option<Progress>,
+    transfer_detail: Option<String>,
+    close_after_drag: bool,
     progress_bar: HWND,
     stop: Option<Stop>,
     shown_progress: u32,
@@ -203,6 +207,8 @@ impl App {
             completed: None,
             drag: None,
             dragging_out: false,
+            close_after_drag: false,
+            transfer_detail: None,
             hovered: None,
             hover_started: std::time::Instant::now(),
             status_color: MUTED,
@@ -618,6 +624,9 @@ impl App {
             }
         };
         if let Event::Progress(progress) = event {
+            if let Some(detail) = &progress.detail {
+                self.transfer_detail = Some(detail.clone());
+            }
             self.progress = Some(progress);
             self.update_progress();
             return;
@@ -677,7 +686,7 @@ impl App {
         self.busy = false;
         self.status_color = MUTED;
         self.pulse = None;
-        self.stop = None;
+        let transferring = self.stop.take().is_some();
         match event {
             Event::Ready(dir, monitor) => {
                 self.directory = Some(dir);
@@ -758,8 +767,13 @@ impl App {
                     self.status("文件已就绪，交由 Windows 复制…", MUTED);
                 } else {
                     let route = self.progress.as_ref().and_then(|p| p.route).unwrap_or("");
+                    let fallback = self.progress.as_ref().is_some_and(|p| p.detail.is_some());
                     self.status(
-                        &format!("传输完成 · {route}{count} 个项目"),
+                        &if fallback {
+                            format!("传输完成 · SFTP 回退 · {count} 项")
+                        } else {
+                            format!("传输完成 · {route}{count} 个项目")
+                        },
                         STATUS_TEXT_SUCCESS,
                     );
                 }
@@ -788,15 +802,23 @@ impl App {
                 error(hwnd, &message);
             }
             Event::Failed(message) => {
+                if transferring {
+                    self.transfer_detail = Some(message.clone());
+                }
                 self.clear_progress();
                 if self.directory.is_none() {
                     self.session = None;
                 }
                 self.selection_changed();
                 let cancelled =
-                    message.contains("已取消") || message.ends_with("另一窗口已中止传输。");
+                    message.contains("已取消") || message.contains("另一窗口已中止传输。");
                 self.status(
-                    message.lines().next().unwrap_or("连接失败"),
+                    if cancelled && (message.contains("暂存") || message.contains("未能清理"))
+                    {
+                        "传输已取消 · 有暂存待清理"
+                    } else {
+                        message.lines().next().unwrap_or("连接失败")
+                    },
                     if cancelled { MUTED } else { FAILURE },
                 );
                 if !cancelled {
@@ -847,6 +869,7 @@ impl App {
             return;
         }
         self.status_color = MUTED;
+        self.transfer_detail = None;
         self.stop = Some(stop);
         self.busy = true;
         self.progress = Some(Progress {
@@ -856,6 +879,8 @@ impl App {
             total: 0,
             done: 0,
             count: 0,
+            detail: None,
+            cleaning: false,
         });
         self.completed = None;
         self.shown_progress = 0;
@@ -868,14 +893,17 @@ impl App {
 
     unsafe fn update_progress(&self) {
         if let Some(p) = &self.progress {
-            if self
-                .stop
-                .as_ref()
-                .is_some_and(|stop| stop.load(Ordering::Relaxed))
-            {
-                label(self.status, "正在取消传输…");
-            } else if p.count == 0 {
+            if p.cleaning {
                 label(self.status, &p.item);
+            } else if self.stop.as_ref().is_some_and(Stop::cancelled) {
+                label(self.status, "正在取消传输…");
+            } else if p.count == 0 || p.item == "打包失败，改用 SFTP" {
+                label(self.status, &p.item);
+            } else if p.detail.is_some() && !p.item.starts_with("打包") {
+                label(
+                    self.status,
+                    &format!("{} / {} · SFTP 回退", bytes(p.bytes), bytes(p.total)),
+                );
             } else {
                 label(
                     self.status,
@@ -885,7 +913,13 @@ impl App {
                         p.count,
                         bytes(p.bytes),
                         bytes(p.total),
-                        p.item
+                        if p.item.starts_with("打包中转 ·") {
+                            "打包中转"
+                        } else if p.item.starts_with("打包传输 ·") {
+                            "打包传输"
+                        } else {
+                            &p.item
+                        }
                     ),
                 );
             }
@@ -930,9 +964,13 @@ impl App {
     }
 
     unsafe fn transfer_command(&mut self, hwnd: HWND, id: u16) {
-        if id == CANCEL_TRANSFER {
+        if matches!(id, CANCEL_TRANSFER | FORCE_TRANSFER) {
             if let Some(stop) = &self.stop {
-                stop.store(true, Ordering::Relaxed);
+                if id == FORCE_TRANSFER {
+                    stop.force();
+                } else {
+                    stop.cancel();
+                }
             }
             self.update_progress();
             return;
@@ -1175,6 +1213,7 @@ impl App {
         };
         if self.stop.is_some() {
             add(CANCEL_TRANSFER, "取消传输");
+            add(FORCE_TRANSFER, "强制结束传输");
         } else if let Some(index) = hit {
             let already_selected = indices.contains(&index);
             if !already_selected {
@@ -1219,6 +1258,9 @@ impl App {
             add(CREATE_FILE, "新建文件");
             add(UPLOAD, "上传文件");
         }
+        if self.transfer_detail.is_some() {
+            add(TRANSFER_DETAIL, "查看传输详情");
+        }
         if !self.busy {
             add(FIND, "筛选当前目录\tCtrl+F");
         }
@@ -1248,6 +1290,17 @@ impl App {
     }
 
     unsafe fn command(&mut self, hwnd: HWND, id: u16) {
+        if id == TRANSFER_DETAIL {
+            if let Some(detail) = &self.transfer_detail {
+                MessageBoxW(
+                    hwnd,
+                    wide(detail).as_ptr(),
+                    wide("传输详情").as_ptr(),
+                    MB_OK,
+                );
+            }
+            return;
+        }
         if id == FIND {
             let field = if self.directory.is_some() {
                 self.filtering = true;
@@ -1283,7 +1336,9 @@ impl App {
                     }
                 }
                 CREATE_FILE | RENAME | COPY | REMOVE => self.mutate(hwnd, id),
-                UPLOAD | DOWNLOAD | CANCEL_TRANSFER => self.transfer_command(hwnd, id),
+                UPLOAD | DOWNLOAD | CANCEL_TRANSFER | FORCE_TRANSFER => {
+                    self.transfer_command(hwnd, id)
+                }
                 END_EDIT => self.end_edit(hwnd),
                 OPEN => {
                     if let Some(entry) = self.chosen().filter(|e| e.file()) {
@@ -1435,6 +1490,9 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
             while PeekMessageW(&mut msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) != 0 {
                 DispatchMessageW(&msg);
             }
+            while PeekMessageW(&mut msg, hwnd, WM_CLOSE, WM_CLOSE, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
             RedrawWindow(
                 hwnd,
                 std::ptr::null(),
@@ -1442,6 +1500,9 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
                 RDW_UPDATENOW | RDW_ALLCHILDREN,
             );
             let app = cell.borrow();
+            if app.close_after_drag {
+                return None;
+            }
             if !app.busy {
                 return (app.status_color != FAILURE
                     && staged.files.iter().all(|file| file.exists()))
@@ -1451,13 +1512,18 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
             if GetAsyncKeyState(VK_ESCAPE as i32) < 0
                 && let Some(stop) = &cell.borrow().stop
             {
-                stop.store(true, Ordering::Relaxed);
+                stop.force();
+                return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
     });
     let mut app = cell.borrow_mut();
     app.dragging_out = false;
+    if app.close_after_drag {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        return;
+    }
     app.clear_progress();
     if app.status_color != FAILURE {
         match result {
@@ -1715,7 +1781,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 app.refresh_profiles();
             }
             WM_COMMAND => {
-                if app.dragging_out && wp as u16 != CANCEL_TRANSFER {
+                if app.dragging_out && !matches!(wp as u16, CANCEL_TRANSFER | FORCE_TRANSFER) {
                     return 0;
                 }
                 let id = wp as u16;
@@ -1960,11 +2026,37 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 PostQuitMessage(0);
                 return 0;
             }
-            WM_CLOSE if app.stop.is_some() => {
-                app.transfer_command(hwnd, CANCEL_TRANSFER);
+            WM_CLOSE if app.dragging_out => {
+                app.close_after_drag = true;
+                if let Some(stop) = &app.stop {
+                    stop.force();
+                } else {
+                    PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+                }
                 return 0;
             }
-            WM_CLOSE if app.dragging_out => return 0,
+            WM_CLOSE if let Some(stop) = &app.stop => {
+                let message = if app.editing {
+                    "关闭窗口会中止传输和编辑回传。本地编辑副本会保留，远端可能留下部分传输文件。是否关闭？"
+                } else {
+                    "关闭窗口会中止传输，远端可能留下部分传输文件。是否关闭？"
+                };
+                if MessageBoxW(
+                    hwnd,
+                    wide(message).as_ptr(),
+                    wide("关闭轻栈").as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) != IDYES
+                {
+                    return 0;
+                }
+                stop.force();
+                // Destroy after releasing the RefCell guard. The worker has no
+                // window handles and does not need to be joined by the UI.
+                drop(app);
+                DestroyWindow(hwnd);
+                return 0;
+            }
             WM_CLOSE if app.editing => {
                 app.end_edit(hwnd);
                 return 0;

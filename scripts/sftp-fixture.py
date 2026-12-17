@@ -5,6 +5,7 @@ import errno
 import os
 from pathlib import Path
 import shlex
+import shutil
 import socket
 import tarfile
 import threading
@@ -18,6 +19,7 @@ class Login(paramiko.ServerInterface):
         self.root = root
         self.tar = options.tar
         self.monitor = options.monitor
+        self.options = options
         self.samples = 0
 
     def archive(self, channel, command):
@@ -30,7 +32,9 @@ class Login(paramiko.ServerInterface):
                 stage = files.local(args[3])
                 if not (stage.name.startswith(".sftpier-") and stage.name.endswith(".partial")):
                     return
-                with channel.makefile("rb") as stream, tarfile.open(fileobj=stream, mode="r|") as tar:
+                time.sleep(self.options.tar_pause)
+                with channel.makefile("rb") as stream, tarfile.open(
+                        fileobj=ThrottledReader(stream, self.options.tar_rate), mode="r|") as tar:
                     for member in tar:
                         if not (member.isfile() or member.isdir()):
                             return
@@ -57,6 +61,27 @@ class Login(paramiko.ServerInterface):
                 channel.close()
 
     def check_channel_exec_request(self, channel, command):
+        if not self.options.no_cleanup and command.startswith(b"rm -rf -- "):
+            args = shlex.split(command.decode("utf-8"))
+            path = Files(self, self.root).local(args[-1])
+            if len(args) != 4 or not (path.name.startswith(".sftpier-")
+                                     and path.name.endswith(".partial")):
+                return False
+
+            def cleanup():
+                status = 0
+                try:
+                    shutil.rmtree(path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    status = 1
+                channel.send_exit_status(status)
+                channel.shutdown_write()
+                channel.close()
+
+            threading.Thread(target=cleanup, daemon=True).start()
+            return True
         if self.tar and command.startswith((b"tar ", b"tar.exe ")):
             threading.Thread(target=self.archive, args=(channel, command), daemon=True).start()
             return True
@@ -104,6 +129,7 @@ class Files(paramiko.SFTPServerInterface):
     def __init__(self, server, root):
         super().__init__(server)
         self.root = root
+        self.options = server.options
 
     def local(self, path):
         parts = self.canonicalize(path).strip("/").split("/")
@@ -141,6 +167,8 @@ class Files(paramiko.SFTPServerInterface):
         return paramiko.SFTP_OK
 
     def remove(self, path):
+        if self.options.remove_delay:
+            time.sleep(self.options.remove_delay)
         self.local(path).unlink()
         return paramiko.SFTP_OK
 
@@ -164,6 +192,18 @@ def sftp_status(method):
         except OSError as error:
             return paramiko.SFTPServer.convert_errno(error.errno)
     return invoke
+
+
+class ThrottledReader:
+    def __init__(self, stream, rate):
+        self.stream = stream
+        self.rate = rate
+
+    def read(self, size):
+        data = self.stream.read(size)
+        if self.rate:
+            time.sleep(len(data) / self.rate)
+        return data
 
 
 for name in ("list_folder", "stat", "lstat", "open", "mkdir", "rmdir", "remove",
@@ -191,6 +231,10 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
     parser.add_argument("--tar", choices=["ok", "fail"], help="simulate tar streaming or partial failure")
+    parser.add_argument("--tar-pause", type=float, default=0, help="pause before unpacking")
+    parser.add_argument("--tar-rate", type=int, default=0, help="cap unpacking input in bytes per second")
+    parser.add_argument("--no-cleanup", action="store_true", help="disable cleanup through exec")
+    parser.add_argument("--remove-delay", type=float, default=0, help="delay each SFTP unlink")
     options = parser.parse_args()
     root = (options.base / "remote").resolve()
     (root / "项目").mkdir(parents=True, exist_ok=True)

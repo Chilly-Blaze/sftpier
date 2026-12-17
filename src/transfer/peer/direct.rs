@@ -1,7 +1,7 @@
 //! Run OpenSSH sftp on one server, pinning the other server's negotiated
 //! public key. Only batch commands cross the client, never file contents.
+use super::exec::Exec;
 use super::*;
-use ssh2::ExtendedData;
 
 fn command(peer: &Endpoint, pin: Option<&str>) -> Result<(String, String)> {
     let safe = |s: &str| {
@@ -129,45 +129,17 @@ fn execute(
     link: &Link,
     budget: Duration,
 ) -> Result<()> {
-    let mut channel = remote.session.channel_session()?;
-    channel.handle_extended_data(ExtendedData::Ignore)?;
-    channel.exec(command)?;
+    let mut channel = Exec::open(remote, link.stop, command)?;
+    channel.require_process_exit();
     for chunk in batch.as_bytes().chunks(32768) {
         check_stop(link.stop)?;
         link.available()?;
         channel.write_all(chunk)?;
     }
     channel.send_eof()?;
-    // A large file can keep sftp quiet for longer than the usual SSH timeout.
-    remote.session.set_blocking(false);
-    let result = (|| -> Result<()> {
-        let start = Instant::now();
-        let mut buffer = [0u8; 4096];
-        loop {
-            check_stop(link.stop)?;
-            link.available()?;
-            if start.elapsed() >= budget {
-                return Err(failure("主机直传超时。"));
-            }
-            remote.session.keepalive_send()?;
-            match channel.read(&mut buffer) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    })();
-    remote.session.set_blocking(true);
-    if let Err(e) = result {
-        let _ = channel.close();
-        return Err(e);
-    }
-    channel.wait_close()?;
-    if channel.exit_status()? != 0 || channel.exit_signal()?.exit_signal.is_some() {
-        return Err(failure("主机直传失败。"));
-    }
-    Ok(())
+    // Direct copies emit no file-byte progress on this connection.
+    channel.set_idle_limit(budget);
+    let mut buffer = [0u8; 4096];
+    while channel.read_with(&mut buffer, || link.available().map(|_| ()))? != 0 {}
+    channel.close("sftp")
 }
