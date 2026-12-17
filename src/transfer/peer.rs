@@ -5,7 +5,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ssh2::RenameFlags;
 use std::{os::windows::io::AsRawHandle, ptr::null_mut};
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::{
+    Foundation::ERROR_NO_DATA,
+    System::Pipes::{PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState},
+};
 
 mod direct;
 mod packed;
@@ -47,6 +50,8 @@ struct Plan {
     origin: Endpoint,
     source: String,
     nodes: Vec<Node>,
+    #[serde(default)]
+    pack_details: bool,
 }
 
 impl Plan {
@@ -118,6 +123,7 @@ impl Plan {
 #[derive(Serialize, Deserialize)]
 enum Request {
     Push(Endpoint, String),
+    PackV2,
     Pack,
     AbortPack,
     Relay,
@@ -131,7 +137,17 @@ struct Link<'a> {
     stop: &'a Stop,
 }
 
-impl Link<'_> {
+impl<'a> Link<'a> {
+    fn new(pipe: File, stop: &'a Stop) -> Result<Self> {
+        if unsafe {
+            SetNamedPipeHandleState(pipe.as_raw_handle(), &PIPE_NOWAIT, null_mut(), null_mut())
+        } == 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self { pipe, stop })
+    }
+
     fn available(&self) -> io::Result<u32> {
         let mut n = 0;
         if unsafe {
@@ -160,34 +176,57 @@ impl Link<'_> {
     fn read<T: DeserializeOwned>(&mut self) -> Result<T> {
         let mut len = [0; 4];
         self.read_exact(&mut len)?;
-        let len = u32::from_le_bytes(len) as usize;
-        if len > 128 * 1024 * 1024 {
-            return Err(failure("跨窗口文件清单过大。"));
-        }
-        let mut bytes = vec![0; len];
-        self.read_exact(&mut bytes)?;
-        Ok(serde_json::from_slice(&bytes)?)
+        read_frame(self, len, 128 * 1024 * 1024)
     }
+}
+
+fn read_frame<T: DeserializeOwned>(input: &mut impl Read, len: [u8; 4], max: usize) -> Result<T> {
+    let len = u32::from_le_bytes(len) as usize;
+    if len > max {
+        return Err(failure("跨窗口消息过大。"));
+    }
+    let mut bytes = vec![0; len];
+    input.read_exact(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 impl Write for Link<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.pipe
-            .write(bytes)
-            .map_err(|_| io::Error::other("另一窗口已中止传输。"))
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let start = Instant::now();
+        loop {
+            self.check_wait(start)?;
+            // The reverse pipe has a 4 KiB quota. A write larger than the
+            // currently available quota may keep returning zero in NOWAIT.
+            match self.pipe.write(&bytes[..bytes.len().min(4096)]) {
+                Ok(0) => {
+                    self.available()?;
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
+                    self.available()?;
+                }
+                Err(_) => return Err(io::Error::other("另一窗口已中止传输。")),
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.pipe.flush()
+        Ok(())
     }
 }
 
 impl Read for Link<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let start = Instant::now();
         loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(io::Error::other("传输已取消。"));
-            }
+            self.check_wait(start)?;
             let available = self.available()? as usize;
             if available > 0 {
                 let len = available.min(buf.len());
@@ -201,6 +240,41 @@ impl Read for Link<'_> {
     }
 }
 
+impl Link<'_> {
+    fn check_wait(&self, start: Instant) -> io::Result<()> {
+        if self.stop.cancelled() {
+            return Err(io::Error::other("传输已取消。"));
+        }
+        if start.elapsed() >= exec::IDLE_LIMIT + Duration::from_secs(5) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "跨窗口传输长时间无进展。",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn pipe_backpressure_can_be_cancelled() -> Result<()> {
+    let (tx, rx) = crate::drop_target::test_pipe();
+    let stop = Stop::default();
+    let cancelled = std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            Link::new(tx, &stop)?
+                .write_all(&vec![0; 1024 * 1024])
+                .map_err(Into::into)
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        stop.cancel();
+        let result: Result<()> = writer.join().unwrap();
+        result
+    });
+    drop(rx);
+    assert!(cancelled.unwrap_err().to_string().contains("已取消"));
+    Ok(())
+}
+
 pub(super) fn send(
     remote: &mut Remote,
     pipe: File,
@@ -210,11 +284,12 @@ pub(super) fn send(
     mut progress: Progress,
     report: &mut impl FnMut(Progress),
 ) -> Result<usize> {
-    let mut link = Link { pipe, stop };
+    let mut link = Link::new(pipe, stop)?;
     let mut plan = Plan {
         origin: Endpoint::from_remote(remote)?,
         source,
         nodes: Vec::new(),
+        pack_details: true,
     };
     for name in names {
         require_leaf(&name)?;
@@ -228,15 +303,27 @@ pub(super) fn send(
             Request::Push(destination, stage) => {
                 let sent = direct::copy(remote, &destination, &plan, &stage, true, &link);
                 check_stop(stop)?;
+                if remote.interrupted() {
+                    sent?;
+                    return Err(failure("源端直传连接已中断。"));
+                }
                 link.frame(&sent.is_ok())?;
             }
-            Request::Pack => {
-                packed::send(remote, &plan, &mut link, &mut progress, report)?;
+            request @ (Request::Pack | Request::PackV2) => {
+                packed::send(
+                    remote,
+                    &plan,
+                    &mut link,
+                    &mut progress,
+                    report,
+                    matches!(request, Request::PackV2),
+                )?;
             }
             // A failed unpack can signal abort just after the last block was sent.
             Request::AbortPack => {}
             Request::Relay => {
-                remote.ensure_connected()?;
+                remote.ensure_connected_if(|| check_stop(stop))?;
+                stop.bind(remote)?;
                 relay(&plan, &mut progress, report, |node, advance| {
                     let from = join(&plan.source, &node.path);
                     let stat = remote.sftp.lstat(Path::new(&from))?;
@@ -295,7 +382,7 @@ pub(super) fn receive(
     mut progress: Progress,
     report: &mut impl FnMut(Progress),
 ) -> Result<usize> {
-    let mut link = Link { pipe, stop };
+    let mut link = Link::new(pipe, stop)?;
     let plan: Plan = link.read()?;
     let mut windows_names = std::collections::BTreeSet::new();
     for node in &plan.nodes {
@@ -317,6 +404,7 @@ pub(super) fn receive(
     let endpoint = Endpoint::from_remote(remote)?;
     plan.start(&mut progress, "正在尝试主机直传…");
     report(progress.clone());
+    let mut pack_failure = None;
     for route in [Route::Pull, Route::Push, Route::Packed, Route::Relay] {
         check_stop(stop)?;
         if matches!(route, Route::Packed) && !packed::eligible(&plan) {
@@ -324,6 +412,9 @@ pub(super) fn receive(
         }
         let stage = join(&target, &format!(".sftpier-{}.partial", unique_id()));
         remote.sftp.mkdir(Path::new(&stage), 0o700)?;
+        let mut publishing = false;
+        let mut push_pending = false;
+        let mut pack_pending = false;
         let result = (|| {
             for node in plan
                 .nodes
@@ -340,11 +431,24 @@ pub(super) fn receive(
                     direct::copy(remote, &plan.origin, &plan, &stage, false, &link).is_ok()
                 }
                 Route::Push => {
+                    push_pending = true;
                     link.frame(&Request::Push(endpoint.clone(), stage.clone()))?;
-                    link.read::<bool>()?
+                    let sent = link.read::<bool>()?;
+                    push_pending = false;
+                    sent
                 }
                 Route::Packed => {
-                    packed::receive(remote, &plan, &stage, &mut link, &mut progress, report)?
+                    pack_pending = true;
+                    let packed =
+                        packed::receive(remote, &plan, &stage, &mut link, &mut progress, report)?;
+                    pack_pending = false;
+                    if let Some(error) = packed {
+                        return Err(failure(error));
+                    }
+                    if !packed::verify(remote, &plan, &stage, stop)? {
+                        return Err(failure("解包后的文件与传输清单不符。"));
+                    }
+                    true
                 }
                 Route::Relay => {
                     link.frame(&Request::Relay)?;
@@ -367,11 +471,7 @@ pub(super) fn receive(
             if !copied {
                 return Ok(false);
             }
-            if matches!(route, Route::Packed) {
-                if !packed::verify(remote, &plan, &stage, stop)? {
-                    return Ok(false);
-                }
-            } else {
+            if !matches!(route, Route::Packed) {
                 for node in plan.nodes.iter().rev() {
                     check_stop(stop)?;
                     let dest = join(&stage, &node.path);
@@ -394,6 +494,7 @@ pub(super) fn receive(
             }
             check_stop(stop)?;
             link.available()?;
+            publishing = true;
             publish(remote, &plan, &stage, &target)?;
             Ok(true)
         })();
@@ -407,11 +508,37 @@ pub(super) fn receive(
             report(progress);
             return Ok(plan.nodes.len());
         }
-        remote
-            .ensure_connected()
-            .and_then(|_| remote.delete_tree(&stage, 0))
-            .map_err(|e| failure(format!("无法清理传输暂存目录 {stage}：{e}")))?;
-        result?;
+        let cause = match result {
+            Err(e) => e,
+            _ => failure("主机直传不可用。"),
+        };
+        // A publish failure may already have rolled back some top-level names.
+        // Only a failed pack/copy/verify is eligible for fallback.
+        if push_pending {
+            return Err(archive::leftover(
+                cause.as_ref(),
+                &stage,
+                "源端直传退出状态未确认",
+            ));
+        }
+        archive::clean_remote(remote, &stage, stop, cause.as_ref(), &mut progress, report)?;
+        check_stop(stop)?;
+        if publishing || pack_pending {
+            return Err(cause);
+        }
+        match route {
+            Route::Packed => {
+                archive::fallback(&mut progress, report, cause.as_ref());
+                pack_failure = Some(cause);
+            }
+            Route::Relay => {
+                return Err(match pack_failure {
+                    Some(first) => failure(format!("打包失败：{first}\nSFTP 中转失败：{cause}")),
+                    None => cause,
+                });
+            }
+            _ => {}
+        }
     }
     Err(failure("跨窗口传输失败。"))
 }
@@ -542,7 +669,7 @@ fn check_relay(extra: usize) -> Result<()> {
             let received = run(&mut writer, receive, &stop, |p| {
                 route = p.route;
                 if attempt == 0 && p.bytes > 0 {
-                    stop.store(true, Ordering::Relaxed);
+                    stop.cancel();
                 }
             });
             (worker.join().unwrap(), received)

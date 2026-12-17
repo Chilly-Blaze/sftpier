@@ -92,6 +92,7 @@ pub struct Remote {
     pub(crate) platform: Platform,
     pub(crate) profile: Profile,
     base: PathBuf,
+    interrupted: std::cell::Cell<bool>,
 }
 
 impl Remote {
@@ -111,22 +112,57 @@ impl Remote {
             platform: profile.platform,
             profile: profile.clone(),
             base: base.to_owned(),
+            interrupted: std::cell::Cell::new(false),
         })
     }
 
     // Require a round trip before starting work. A successful keepalive write alone
     // cannot detect a half-open TCP connection. Never replay a partial mutation.
     pub(crate) fn ensure_connected(&mut self) -> Result<()> {
-        match self.sftp.stat(Path::new(".")) {
-            Ok(_) => Ok(()),
-            Err(e) if matches!(e.code(), ErrorCode::SFTP(code) if code != 6 && code != 7) => Ok(()),
-            Err(_) => {
-                let platform = self.platform;
-                *self = Self::open(&self.profile, &self.base, false)?;
-                self.platform = platform;
-                Ok(())
+        self.ensure_connected_if(|| Ok(()))
+    }
+
+    pub(crate) fn ensure_connected_if(&mut self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        let reconnect = if self.interrupted() {
+            true
+        } else {
+            match self.sftp.stat(Path::new(".")) {
+                Ok(_) => false,
+                Err(e) if matches!(e.code(), ErrorCode::SFTP(code) if code != 6 && code != 7) => {
+                    false
+                }
+                Err(_) => true,
             }
+        };
+        check()?;
+        if reconnect {
+            self.reconnect()?;
         }
+        Ok(())
+    }
+
+    fn reconnect(&mut self) -> Result<()> {
+        let platform = self.platform;
+        *self = Self::open(&self.profile, &self.base, false)?;
+        self.platform = platform;
+        Ok(())
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.interrupted.get()
+    }
+
+    pub(crate) fn interrupt(&self) {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{SD_BOTH, shutdown};
+        self.interrupted.set(true);
+        unsafe { shutdown(self.session.as_raw_socket() as usize, SD_BOTH) };
+    }
+
+    pub(crate) fn transfer_socket(&self) -> io::Result<TcpStream> {
+        use std::os::windows::io::{AsRawSocket, BorrowedSocket};
+        let socket = unsafe { BorrowedSocket::borrow_raw(self.session.as_raw_socket()) };
+        Ok(TcpStream::from(socket.try_clone_to_owned()?))
     }
 
     fn browse(&mut self, path: &str) -> Result<Directory> {
@@ -254,19 +290,30 @@ impl Remote {
     }
 
     pub(crate) fn delete_tree(&self, path: &str, depth: u32) -> Result<()> {
+        self.delete_tree_checked(path, depth, &mut || Ok(()))
+    }
+
+    pub(crate) fn delete_tree_checked(
+        &self,
+        path: &str,
+        depth: u32,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
         if depth > 256 {
             return Err(failure("目录嵌套超过 256 层。"));
         }
         let target = Path::new(path);
-        let delete = || -> Result<()> {
+        let mut delete = || -> Result<()> {
             if self.sftp.lstat(target)?.is_dir() {
-                let (children, skipped) = self.entries(path)?;
+                let (children, skipped) = self.entries_checked(path, check)?;
                 if skipped > 0 {
                     return Err(failure("目录包含无法删除的文件名。"));
                 }
                 for entry in children {
-                    self.delete_tree(&join(path, &entry.name), depth + 1)?;
+                    self.delete_tree_checked(&join(path, &entry.name), depth + 1, check)?;
                 }
+                check()?;
                 self.sftp.rmdir(target)?;
             } else {
                 self.sftp.unlink(target)?;
@@ -326,10 +373,19 @@ impl Remote {
     }
 
     pub(crate) fn entries(&self, path: &str) -> Result<(Vec<Entry>, usize)> {
+        self.entries_checked(path, &mut || Ok(()))
+    }
+
+    fn entries_checked(
+        &self,
+        path: &str,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<(Vec<Entry>, usize)> {
         let mut handle = self.sftp.opendir(Path::new(path))?;
         let mut entries = Vec::new();
         let mut skipped = 0;
         loop {
+            check()?;
             // ssh2 consumes an entry before converting its bytes to a Windows PathBuf.
             // A non-UTF-8 name may panic during conversion. Continue with the next entry.
             let item = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle.readdir()));
@@ -612,7 +668,10 @@ impl Worker {
                 };
                 if !matches!(
                     command,
-                    Command::KeepEdit | Command::FinishEdit | Command::ResolveEdit(_)
+                    Command::KeepEdit
+                        | Command::FinishEdit
+                        | Command::ResolveEdit(_)
+                        | Command::Transfer { .. }
                 ) && let Err(e) = remote.ensure_connected()
                 {
                     if outbox
@@ -668,7 +727,11 @@ impl Worker {
                     }) {
                         Ok(count) => Event::Transferred {
                             count,
-                            directory: remote.browse(&current).ok(),
+                            directory: if stop.cancelled() {
+                                None
+                            } else {
+                                remote.browse(&current).ok()
+                            },
                         },
                         Err(e) => Event::Failed(e.to_string()),
                     },
@@ -954,7 +1017,7 @@ mod tests {
             &cancel,
             |progress| {
                 if progress.bytes > 0 {
-                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cancel.cancel();
                 }
             },
         );

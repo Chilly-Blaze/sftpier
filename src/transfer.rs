@@ -3,19 +3,70 @@ use ssh2::FileStat;
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
     io::{self, Read, Write},
+    net::{Shutdown, TcpStream},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
 mod archive;
+mod exec;
 pub mod peer;
 
-pub type Stop = Arc<AtomicBool>;
+#[derive(Clone, Default)]
+pub struct Stop(Arc<TransferControl>);
+
+#[derive(Default)]
+struct TransferControl {
+    cancelled: AtomicBool,
+    forced: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+impl Stop {
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn force(&self) {
+        self.cancel();
+        self.0.forced.store(true, Ordering::Relaxed);
+        if let Some(socket) = self.0.socket.lock().unwrap().as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn forced(&self) -> bool {
+        self.0.forced.load(Ordering::Relaxed)
+    }
+
+    fn bind(&self, remote: &Remote) -> Result<()> {
+        let mut socket = self.0.socket.lock().unwrap();
+        check_stop(self)?;
+        *socket = Some(remote.transfer_socket()?);
+        Ok(())
+    }
+
+    fn unbind(&self) {
+        self.0.socket.lock().unwrap().take();
+    }
+}
+
+struct Unbind<'a>(&'a Stop);
+
+impl Drop for Unbind<'_> {
+    fn drop(&mut self) {
+        self.0.unbind();
+    }
+}
 
 pub enum Transfer {
     Send {
@@ -46,6 +97,8 @@ pub struct Progress {
     pub total: u64,
     pub done: usize,
     pub count: usize,
+    pub detail: Option<String>,
+    pub cleaning: bool,
 }
 
 enum Item {
@@ -101,6 +154,32 @@ pub fn run(
     stop: &Stop,
     mut report: impl FnMut(Progress),
 ) -> Result<usize> {
+    stop.bind(remote)?;
+    let _unbind = Unbind(stop);
+    let result = (|| {
+        remote.ensure_connected_if(|| check_stop(stop))?;
+        stop.bind(remote)?;
+        run_bound(remote, transfer, stop, &mut report)
+    })();
+    if stop.forced() {
+        remote.interrupt();
+        if let Err(error) = result {
+            return Err(if error.to_string().contains("已取消") {
+                error
+            } else {
+                failure(format!("传输已取消。\n{error}"))
+            });
+        }
+    }
+    result
+}
+
+fn run_bound(
+    remote: &mut Remote,
+    transfer: Transfer,
+    stop: &Stop,
+    mut report: impl FnMut(Progress),
+) -> Result<usize> {
     let mut progress = Progress {
         route: None,
         item: "正在扫描文件和目录…".into(),
@@ -108,6 +187,8 @@ pub fn run(
         total: 0,
         done: 0,
         count: 0,
+        detail: None,
+        cleaning: false,
     };
     report(progress.clone());
     let mut plan = Vec::new();
@@ -259,8 +340,24 @@ pub fn run(
     })();
     if let Err(error) = result {
         let mut left = 0;
+        let mut first_left = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let previous_timeout = remote.session.timeout();
+        remote.session.set_timeout(1000);
+        if !created.is_empty() {
+            progress.cleaning = true;
+            progress.item = "正在清理暂存…".into();
+            report(progress.clone());
+        }
         for entry in created.into_iter().rev() {
             let rollback = match entry {
+                Created::Remote(path, _)
+                    if stop.forced() || remote.interrupted() || Instant::now() >= deadline =>
+                {
+                    first_left.get_or_insert(path);
+                    left += 1;
+                    continue;
+                }
                 Created::Remote(path, dir) => if dir {
                     remote.sftp.rmdir(Path::new(&path))
                 } else {
@@ -274,13 +371,21 @@ pub fn run(
                 left += 1;
             }
         }
-        return if left == 0 {
-            Err(error)
+        remote.session.set_timeout(previous_timeout);
+        let error = if left == 0 {
+            error
         } else {
-            Err(failure(format!(
-                "{error} · 有 {left} 个部分传输项目未能清理。"
-            )))
+            failure(format!(
+                "{error}\n有 {left} 个部分传输项目未能清理。{}",
+                first_left.map_or_else(String::new, |path| format!("远端路径示例：{path}"))
+            ))
         };
+        return Err(match progress.detail {
+            Some(original) if !error.to_string().contains(&original) && !stop.cancelled() => {
+                failure(format!("{error}\n{original}"))
+            }
+            _ => error,
+        });
     }
     report(progress);
     result
@@ -491,7 +596,7 @@ fn check_depth(stop: &Stop, depth: usize) -> Result<()> {
 }
 
 pub fn check_stop(stop: &Stop) -> Result<()> {
-    if stop.load(Ordering::Relaxed) {
+    if stop.cancelled() {
         return Err(failure("传输已取消。"));
     }
     Ok(())
@@ -518,6 +623,164 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires project-local tar fixture with a 14s unpack pause"]
+    fn packed_upload_resumes_after_backpressure() -> Result<()> {
+        let (base, mut remote, name) = delayed_archive()?;
+        let start = Instant::now();
+        let mut last = None;
+        let count = run(
+            &mut remote,
+            Transfer::Upload {
+                paths: vec![base.join(&name)],
+                target: "/".into(),
+            },
+            &Stop::default(),
+            |p| last = Some(p),
+        )?;
+        assert!(start.elapsed() >= Duration::from_secs(14));
+        assert_eq!(count, 33);
+        let last = last.unwrap();
+        assert_eq!(last.done, count);
+        assert!(last.detail.is_none());
+        let mut contents = Vec::new();
+        remote
+            .sftp
+            .open(Path::new(&format!("/{name}/00")))?
+            .read_to_end(&mut contents)?;
+        assert_eq!(contents, vec![0x7a; 4 * 1024 * 1024]);
+        remote.delete_tree(&join("/", &name), 0)?;
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires stalled tar fixture and SFTPIER_TEST_IDLE_MS=800"]
+    fn stalled_archive_times_out_and_can_be_cancelled() -> Result<()> {
+        let (base, mut remote, name) = delayed_archive()?;
+        for action in ["timeout", "cancel", "force"] {
+            let stop = Stop::default();
+            let mut armed = false;
+            let start = Instant::now();
+            let result = std::thread::scope(|scope| {
+                run(
+                    &mut remote,
+                    Transfer::Upload {
+                        paths: vec![base.join(&name)],
+                        target: "/".into(),
+                    },
+                    &stop,
+                    |p| {
+                        if action != "timeout" && !armed && p.item.starts_with("打包传输") {
+                            armed = true;
+                            let s = stop.clone();
+                            scope.spawn(move || {
+                                std::thread::sleep(Duration::from_millis(200));
+                                if action == "force" {
+                                    s.force();
+                                } else {
+                                    s.cancel();
+                                }
+                            });
+                        }
+                    },
+                )
+            });
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(if action == "timeout" {
+                    "长时间无进展"
+                } else {
+                    "已取消"
+                }),
+                "{error}"
+            );
+            assert!(error.contains(".partial"), "{error}");
+            assert!(start.elapsed() < Duration::from_secs(5));
+            remote.ensure_connected()?;
+            assert!(!remote.exists(&join("/", &name))?);
+        }
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    fn delayed_archive() -> Result<(PathBuf, Remote, String)> {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(crate::editor::unique_id());
+        let name = format!("backpressure-{}", crate::editor::unique_id());
+        let source = base.join(&name);
+        fs::create_dir_all(&source)?;
+        fs::write(source.join("00"), vec![0x7a; 4 * 1024 * 1024])?;
+        for index in 1..32 {
+            fs::write(source.join(format!("{index:02}")), [index as u8])?;
+        }
+        let profile = crate::config::Profile::new(
+            "fixture".into(),
+            "127.0.0.1".into(),
+            std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
+            "fixture".into(),
+            "/".into(),
+            zeroize::Zeroizing::new("loopback-fixture".into()),
+            None,
+        )?;
+        let remote = Remote::connect(&profile, &base)?;
+        Ok((base, remote, name))
+    }
+
+    #[test]
+    #[ignore = "requires fixture with --no-cleanup --remove-delay 0.03"]
+    fn cancelling_sftp_cleanup_preserves_the_original_error() -> Result<()> {
+        let (base, remote, _) = delayed_archive()?;
+        let stage = join(
+            "/",
+            &format!(".sftpier-{}.partial", crate::editor::unique_id()),
+        );
+        remote.sftp.mkdir(Path::new(&stage), 0o700)?;
+        for index in 0..64 {
+            remote
+                .exclusive(&join(&stage, &index.to_string()), 0o600)?
+                .close()?;
+        }
+        let stop = Stop::default();
+        let mut progress = Progress {
+            route: None,
+            item: String::new(),
+            bytes: 0,
+            total: 0,
+            done: 0,
+            count: 64,
+            detail: None,
+            cleaning: false,
+        };
+        let cause = failure("远端 tar 退出码 2。");
+        let result = std::thread::scope(|scope| {
+            archive::clean_remote(
+                &remote,
+                &stage,
+                &stop,
+                cause.as_ref(),
+                &mut progress,
+                &mut |p| {
+                    assert!(p.cleaning);
+                    scope.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(180));
+                        stop.cancel();
+                    });
+                },
+            )
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("退出码 2") && error.contains("已取消") && error.contains(&stage),
+            "{error}"
+        );
+        assert!(!remote.entries(&stage)?.0.is_empty());
+        remote.delete_tree(&stage, 0)?;
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires project-local loopback SFTP fixture"]
@@ -563,7 +826,7 @@ mod tests {
         let cancel = Stop::default();
         let error = run(&mut remote, upload(), &cancel, |p| {
             if p.bytes > 0 {
-                cancel.store(true, Ordering::Relaxed);
+                cancel.cancel();
             }
         })
         .unwrap_err();

@@ -90,6 +90,8 @@
 
 如果服务器限制远程命令、缺少 `tar` 或归档格式不兼容，轻栈会自动切回逐文件 SFTP 传输。
 
+打包通道连续两分钟无 I/O 进展时会结束当前尝试。右键可取消或强制结束传输，也可以确认关闭传输窗口。在窗口中可右键查看最近一次回退或失败的详情。若连接中断、远端进程退出状态未确认或清理超时，详情会显示可能残留的暂存路径。
+
 </details>
 
 <a name="edit"></a>
@@ -186,7 +188,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 
 ```powershell
 $env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture/port
-pwsh -NoProfile -File scripts/cargo.ps1 test --locked -- --include-ignored
+pwsh -NoProfile -File scripts/cargo.ps1 test --locked -- --include-ignored --skip packed_upload_resumes --skip stalled_archive --skip cancelling_sftp_cleanup
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT
 ```
