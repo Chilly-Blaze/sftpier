@@ -9,15 +9,7 @@
   Windows x64 原生 SSH / SFTP 客户端，双击一个 EXE 即可运行。
 </p>
 
-<p align="center">
-  <a href="./media/SftPier-Before-Sunset.mp4?raw=true">
-    <img src="./media/SftPier-poster.jpg" width="760" alt="打开轻栈宣传片《日落之前》，看一封信如何从西岸送到东岸">
-  </a>
-  <br>
-  <strong><a href="./media/SftPier-Before-Sunset.mp4?raw=true">观看《日落之前》</a></strong>
-  &nbsp;·&nbsp; 50 秒 &nbsp;·&nbsp; 1080p &nbsp;·&nbsp;
-  <a href="./media/SftPier-Before-Sunset.mp4">MP4 文件（55 MiB）</a>
-</p>
+https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 <p align="center">
   <a href="https://github.com/Chilly-Blaze/sftpier/releases">发布版本</a> &nbsp;·&nbsp;
