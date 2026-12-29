@@ -1,4 +1,7 @@
-use super::{BOTTOM, BUTTONS, COPY_ALL, OPEN, RESET, RIGHT, TRIM, View, shell::Size};
+use super::{
+    BOTTOM, BUTTONS, CLOSE, COPY_ALL, FIND, NEXT, OPEN, PREVIOUS, RESET, RIGHT, TRIM, View,
+    shell::Size,
+};
 use crate::win::*;
 use std::{num::NonZeroU16, ptr::null_mut};
 use vt100::{Cell, Color};
@@ -74,7 +77,8 @@ pub(super) struct Fonts {
     pub height: i32,
     pub left: i32,
     pub top: i32,
-    title: HFONT,
+    pub title: HFONT,
+    counter: HFONT,
     faces: [HFONT; 4],
 }
 
@@ -111,6 +115,7 @@ impl Fonts {
             left: scale(hwnd, 12),
             top: scale(hwnd, 47),
             title: font(hwnd, 15, FW_SEMIBOLD as i32),
+            counter: font(hwnd, 13, FW_NORMAL as i32),
             faces,
         }
     }
@@ -131,6 +136,7 @@ impl Drop for Fonts {
                 DeleteObject(font);
             }
             DeleteObject(self.title);
+            DeleteObject(self.counter);
         }
     }
 }
@@ -214,7 +220,21 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let pen = CreatePen(PS_SOLID, s(1), ink);
     let old = SelectObject(dc, pen);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    if id == COPY_ALL {
+    if id == FIND {
+        Ellipse(dc, x - s(7), y - s(7), x + s(4), y + s(4));
+        MoveToEx(dc, x + s(2), y + s(2), null_mut());
+        LineTo(dc, x + s(8), y + s(8));
+    } else if id == PREVIOUS || id == NEXT {
+        let dy = if id == PREVIOUS { s(3) } else { -s(3) };
+        MoveToEx(dc, x - s(6), y + dy, null_mut());
+        LineTo(dc, x, y - dy);
+        LineTo(dc, x + s(6), y + dy);
+    } else if id == CLOSE {
+        for dx in [-s(5), s(5)] {
+            MoveToEx(dc, x - dx, y - s(5), null_mut());
+            LineTo(dc, x + dx, y + s(5));
+        }
+    } else if id == COPY_ALL {
         MoveToEx(dc, x - s(4), y + s(4), null_mut());
         LineTo(dc, x - s(7), y + s(4));
         LineTo(dc, x - s(7), y - s(7));
@@ -266,6 +286,11 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     SelectObject(dc, old_brush);
     SelectObject(dc, old);
     DeleteObject(pen);
+}
+
+pub(super) unsafe fn query_right(hwnd: HWND, width: i32) -> i32 {
+    // Reserve enough width for both counters on a full 100,000-line log.
+    width - scale(hwnd, if width >= scale(hwnd, 340) { 256 } else { 100 })
 }
 
 pub(super) struct Scrollbar {
@@ -348,10 +373,48 @@ impl View {
             BORDER,
         );
         let title_right = rect.right - s(32) * BUTTONS.len() as i32 - s(7);
-        if title_right >= s(32) {
+        if let Some(search) = &self.search {
+            let right = query_right(hwnd, rect.right);
+            let missing = !search.scanning && search.count == 0 && !search.empty();
+            let edge = if missing { FAILURE } else { ROSE };
+            rounded(
+                dc,
+                RECT {
+                    left: s(7),
+                    top: s(5),
+                    right,
+                    bottom: s(32),
+                },
+                s(8),
+                PANEL,
+                edge,
+            );
+            if !search.empty() && right < rect.right - s(100) {
+                let label = if search.scanning {
+                    "…".to_owned()
+                } else if missing {
+                    "无匹配".to_owned()
+                } else {
+                    format!("{} / {}", search.index + 1, search.count)
+                };
+                paint_text(
+                    dc,
+                    &mut RECT {
+                        left: right,
+                        right: rect.right - s(96),
+                        bottom: s(37),
+                        ..rect
+                    },
+                    &label,
+                    fonts.counter,
+                    if missing { FAILURE } else { MUTED },
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                );
+            }
+        } else if title_right >= s(32) {
             prompt(dc, hwnd, s(13), s(18));
         }
-        if title_right >= s(77) {
+        if self.search.is_none() && title_right >= s(77) {
             paint_text(
                 dc,
                 &mut RECT {
@@ -379,6 +442,7 @@ impl View {
         let screen = self.viewport.screen(&self.parser);
         let (rows, cols) = screen.size();
         let selection = self.selected();
+        let highlight = self.search.as_ref().and_then(|s| s.highlight);
         let pixel = s(1);
         let underline = s(2);
         let saved = SaveDC(dc);
@@ -387,8 +451,15 @@ impl View {
         let advances = [fonts.width; 256];
         for row in 0..rows.get() {
             let y = body.top + i32::from(row) * fonts.height;
-            let is_selected = |col| {
-                selection.is_some_and(|(start, end)| start <= (row, col) && (row, col) <= end)
+            let background = |col| {
+                let covers = |(start, end)| start <= (row, col) && (row, col) <= end;
+                if selection.is_some_and(covers) {
+                    Some(rgb(0xf6, 0xd5, 0xe3))
+                } else if highlight.is_some_and(covers) {
+                    Some(rgb(0xff, 0xe1, 0xa6))
+                } else {
+                    None
+                }
             };
             let mut next = 0;
             while next < cols.get() {
@@ -400,8 +471,8 @@ impl View {
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let selected = is_selected(col);
-                if !selected
+                let selected = background(col);
+                if selected.is_none()
                     && !cell.has_contents()
                     && cell.bgcolor() == Color::Default
                     && !cell.inverse()
@@ -409,8 +480,8 @@ impl View {
                 {
                     continue;
                 }
-                let (fg, bg) = if selected {
-                    (INK, rgb(0xf6, 0xd5, 0xe3))
+                let (fg, bg) = if let Some(bg) = selected {
+                    (INK, bg)
                 } else {
                     colors(cell)
                 };
@@ -426,11 +497,11 @@ impl View {
                     while len < glyphs.len()
                         && let Some(other) = screen.cell(row, next)
                         && other.contents().len() == 1
-                        && is_selected(next) == selected
+                        && background(next) == selected
                         && other.bold() == cell.bold()
                         && other.italic() == cell.italic()
                         && other.underline() == cell.underline()
-                        && (selected || colors(other) == (fg, bg))
+                        && (selected.is_some() || colors(other) == (fg, bg))
                     {
                         glyphs[len] = u16::from(other.contents().as_bytes()[0]);
                         len += 1;

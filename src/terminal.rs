@@ -11,7 +11,7 @@ pub(crate) use dock::Dock;
 pub(crate) use paint::draw_button;
 
 use crate::{config::Profile, win::*};
-use history::{HOT_ROWS, History, Viewport};
+use history::{HOT_ROWS, History, Search, Viewport};
 use paint::Fonts;
 use shell::{Input, Output, Shell, Size};
 use std::{
@@ -35,7 +35,18 @@ pub const HIDE: u16 = 139;
 const COPY_ALL: u16 = 140;
 const TRIM: u16 = 141;
 const RESET: u16 = 142;
-const BUTTONS: [(u16, &str); 6] = [
+const FIND: u16 = 143;
+const QUERY: u16 = 144;
+const PREVIOUS: u16 = 145;
+const NEXT: u16 = 146;
+const CLOSE: u16 = 147;
+const SEARCH_BUTTONS: [(u16, &str); 3] = [
+    (PREVIOUS, "上一个匹配项"),
+    (NEXT, "下一个匹配项"),
+    (CLOSE, "关闭搜索"),
+];
+const BUTTONS: [(u16, &str); 7] = [
+    (FIND, "搜索终端 (Ctrl+F)"),
     (COPY_ALL, "复制全部输出"),
     (TRIM, "清除可见区域上方的历史"),
     (RESET, "重置终端"),
@@ -171,6 +182,7 @@ struct View {
     shell: Option<Shell>,
     parser: vt100::Parser<Replies>,
     viewport: Viewport,
+    search: Option<Search>,
     pending_copy: Option<input::PendingCopy>,
     fonts: Fonts,
     high_surrogate: Option<u16>,
@@ -185,6 +197,18 @@ impl View {
         for (id, caption) in BUTTONS {
             button(hwnd, id, caption);
         }
+        for (id, caption) in SEARCH_BUTTONS {
+            ShowWindow(button(hwnd, id, caption), SW_HIDE);
+        }
+        let edit = child(
+            hwnd,
+            "EDIT",
+            "",
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+            QUERY,
+        );
+        SendMessageW(edit, EM_SETCUEBANNER, 1, wide("搜索终端").as_ptr() as isize);
         Self {
             profile: profile.clone(),
             base: base.to_owned(),
@@ -197,6 +221,7 @@ impl View {
                 Replies::default(),
             ),
             viewport: Viewport::default(),
+            search: None,
             pending_copy: None,
             fonts: Fonts::new(hwnd, 15),
             high_surrogate: None,
@@ -207,6 +232,28 @@ impl View {
         }
     }
 
+    unsafe fn search_bar(&mut self, hwnd: HWND, open: bool) {
+        let edit = GetDlgItem(hwnd, QUERY.into());
+        self.search = open.then(|| Search::new(text(edit), &self.parser));
+        self.selection = None;
+        self.resize(hwnd);
+        for id in BUTTONS
+            .iter()
+            .chain(&SEARCH_BUTTONS)
+            .map(|b| b.0)
+            .chain([QUERY])
+        {
+            ShowWindow(
+                GetDlgItem(hwnd, id.into()),
+                if (id >= QUERY) == open {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+    }
+
     unsafe fn resize(&mut self, hwnd: HWND) {
         let mut bounds = RECT::default();
         GetClientRect(hwnd, &mut bounds);
@@ -214,21 +261,37 @@ impl View {
             return;
         }
         let s = |n| scale(hwnd, n);
-        let spacing = ((bounds.right - s(8)) / BUTTONS.len() as i32).clamp(1, s(32));
-        let width = (spacing - s(4)).max(1);
-        let mut left = bounds.right - s(7) - width - (BUTTONS.len() as i32 - 1) * spacing;
-        let buttons = BUTTONS.map(|(id, _)| {
-            let x = left;
-            left += spacing;
-            (GetDlgItem(hwnd, id.into()), x, s(5), width, s(27))
-        });
-        place_controls(&buttons);
+        if self.search.is_some() {
+            let edit = GetDlgItem(hwnd, QUERY.into());
+            set_font(edit, self.fonts.title);
+            let right = paint::query_right(hwnd, bounds.right);
+            let mut x = bounds.right - s(96);
+            place_controls(&SEARCH_BUTTONS.map(|(id, _)| {
+                let pos = x;
+                x += s(30);
+                (GetDlgItem(hwnd, id.into()), pos, s(5), s(28), s(27))
+            }));
+            place_controls(&[(edit, s(13), s(8), (right - s(19)).max(1), s(21))]);
+        } else {
+            let spacing = ((bounds.right - s(8)) / BUTTONS.len() as i32).clamp(1, s(32));
+            let width = (spacing - s(4)).max(1);
+            let mut left = bounds.right - s(7) - width - (BUTTONS.len() as i32 - 1) * spacing;
+            let buttons = BUTTONS.map(|(id, _)| {
+                let x = left;
+                left += spacing;
+                (GetDlgItem(hwnd, id.into()), x, s(5), width, s(27))
+            });
+            place_controls(&buttons);
+        }
         let size = self.fonts.grid(&bounds);
         if self.shell.is_none() && matches!(self.state, State::Starting) {
             self.start(hwnd);
         } else if self.parser.screen().size() != (size.rows, size.cols) {
             self.selection = None;
             self.viewport.resize(&mut self.parser, size);
+            if let Some(search) = &mut self.search {
+                search.restart(&self.parser, search.index);
+            }
             if let Some(shell) = &self.shell {
                 let _ = shell.input.send(Input::Resize(size));
             }
@@ -251,6 +314,8 @@ impl View {
         self.high_surrogate = None;
         self.parser =
             vt100::Parser::new_with_callbacks(size.rows, size.cols, HOT_ROWS, Replies::default());
+        self.search = self.search.take().map(|_| Search::default());
+        label(GetDlgItem(hwnd, QUERY.into()), "");
         self.shell = Some(Shell::start(&self.profile, &self.base, size));
         SetTimer(hwnd, 1, 24, None);
         invalidate(hwnd);
@@ -267,6 +332,11 @@ impl View {
 
     unsafe fn poll(&mut self, hwnd: HWND) {
         self.finish_copy(hwnd);
+        if let Some(search) = &mut self.search
+            && search.step(&mut self.viewport, &mut self.parser)
+        {
+            invalidate(hwnd);
+        }
         if let State::Restart(at) = self.state
             && Instant::now() >= at
         {
@@ -282,7 +352,15 @@ impl View {
                     label(hwnd, "终端 · 已连接");
                 }
                 Ok(Output::Bytes(bytes)) => {
+                    let alternate = self.parser.screen().alternate_screen();
                     self.viewport.process(&mut self.parser, &bytes);
+                    if let Some(search) = &mut self.search {
+                        if alternate != self.parser.screen().alternate_screen() {
+                            search.restart(&self.parser, usize::MAX);
+                        } else {
+                            search.output(self.parser.screen());
+                        }
+                    }
                     let replies = &mut self.parser.callbacks_mut().bytes;
                     if !replies.is_empty() {
                         let _ = shell.input.send(Input::Bytes(std::mem::take(replies)));
@@ -344,7 +422,19 @@ pub unsafe fn dispatch(parent: HWND, msg: &MSG) -> bool {
             }
         }
     }
-    if GetDlgCtrlID(msg.hwnd) != VIEW as i32 {
+    let id = GetDlgCtrlID(msg.hwnd);
+    if id == QUERY as i32 && msg.message == WM_KEYDOWN {
+        let command = match msg.wParam as u16 {
+            VK_ESCAPE => CLOSE,
+            VK_RETURN if GetKeyState(VK_SHIFT as i32) < 0 => PREVIOUS,
+            VK_RETURN => NEXT,
+            VK_F if GetKeyState(VK_CONTROL as i32) < 0 => FIND,
+            _ => return false,
+        };
+        SendMessageW(GetParent(msg.hwnd), WM_COMMAND, command.into(), 0);
+        return true;
+    }
+    if id != VIEW as i32 {
         return false;
     }
     if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
@@ -371,6 +461,55 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         && let Ok(mut view) = cell.try_borrow_mut()
     {
         match msg {
+            WM_KEYDOWN
+                if (wp == VK_F as usize
+                    && GetKeyState(VK_CONTROL as i32) < 0
+                    && GetKeyState(VK_MENU as i32) >= 0)
+                    || (wp == VK_ESCAPE as usize && view.search.is_some()) =>
+            {
+                drop(view);
+                let command = if wp == VK_ESCAPE as usize {
+                    CLOSE
+                } else {
+                    FIND
+                };
+                SendMessageW(hwnd, WM_COMMAND, command.into(), 0);
+                return 1;
+            }
+            WM_COMMAND if matches!(wp as u16, FIND | PREVIOUS | NEXT | CLOSE) => {
+                let edit = GetDlgItem(hwnd, QUERY.into());
+                let command = wp as u16;
+                if matches!(command, FIND | CLOSE) {
+                    view.search_bar(hwnd, command == FIND);
+                } else {
+                    let view = &mut *view;
+                    if let Some(search) = &mut view.search
+                        && !search.scanning
+                    {
+                        let count = search.count.max(1);
+                        let delta = if command == PREVIOUS { count - 1 } else { 1 };
+                        search.restart(&view.parser, (search.index + delta) % count);
+                        view.selection = None;
+                        invalidate(hwnd);
+                    }
+                }
+                drop(view);
+                SetFocus(if command == CLOSE { hwnd } else { edit });
+                if command == FIND {
+                    SendMessageW(edit, EM_SETSEL, 0, -1);
+                }
+                return 0;
+            }
+            WM_COMMAND
+                if wp as u16 == QUERY
+                    && (wp >> 16) as u32 == EN_CHANGE
+                    && view.search.is_some() =>
+            {
+                view.search = Some(Search::new(text(lp as HWND), &view.parser));
+                view.selection = None;
+                invalidate(hwnd);
+                return 0;
+            }
             WM_COMMAND if matches!(wp as u16, COPY_ALL | TRIM | RESET) => {
                 match wp as u16 {
                     COPY_ALL => view.copy_all(),
@@ -572,6 +711,55 @@ mod tests {
             .to_owned();
         view.resize(&mut terminal, size(8, 6));
         assert!(view.screen(&terminal).contents().starts_with(&first));
+    }
+
+    #[test]
+    fn search_spans_wraps_colours_and_the_archive_boundary() {
+        let mut terminal = parser(3, 8);
+        let mut view = Viewport::default();
+        view.process(&mut terminal, "012345中\x1b[32m文\x1b[0m123\r\n".as_bytes());
+        view.process(&mut terminal, &b"log\r\n".repeat(66));
+        let mut search = Search::new("中文1".into(), &terminal);
+        while !search.step(&mut view, &mut terminal) {}
+        assert_eq!(search.count, 1);
+        assert_eq!(search.highlight, Some(((0, 6), (1, 2))));
+        assert!(view.screen(&terminal).contents().contains("文123"));
+        view.resize(&mut terminal, size(4, 5));
+        search.restart(&terminal, 0);
+        while !search.step(&mut view, &mut terminal) {}
+        assert_eq!(search.highlight, Some(((0, 1), (1, 0))));
+        view.bottom(&mut terminal);
+        view.trim(&mut terminal);
+        search.restart(&terminal, 0);
+        while !search.step(&mut view, &mut terminal) {}
+        assert_eq!(search.count, 0);
+        assert!(search.highlight.is_none());
+    }
+
+    #[test]
+    fn search_navigates_old_and_live_hits_without_changing_output() {
+        let mut terminal = parser(4, 12);
+        let mut view = Viewport::default();
+        view.process(&mut terminal, b"ababa\r\n");
+        view.process(&mut terminal, &b"log\r\n".repeat(100));
+        view.process(&mut terminal, "中文 aba".as_bytes());
+        let before = copied(&terminal);
+        let mut search = Search::new("aba".into(), &terminal);
+        while !search.step(&mut view, &mut terminal) {}
+        assert_eq!(search.count, 3);
+        assert_eq!(search.highlight, Some(((3, 5), (3, 7))));
+        for index in [0, 1] {
+            search.restart(&terminal, index);
+            while !search.step(&mut view, &mut terminal) {}
+            assert_eq!(view.range(&terminal).0, 0);
+            let col = 2 * index as u16;
+            assert_eq!(search.highlight, Some(((0, col), (0, col + 2))));
+        }
+        assert_eq!(copied(&terminal), before);
+        view.process(&mut terminal, b"\x1b[?1049happ");
+        search.restart(&terminal, 0);
+        while !search.step(&mut view, &mut terminal) {}
+        assert_eq!(search.count, 0);
     }
 
     #[test]

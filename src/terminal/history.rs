@@ -2,6 +2,8 @@
 //! Each archived row starts with default attributes and ends in LF only for a
 //! hard break. Snapshots share immutable rows with the clipboard worker.
 use super::{Replies, Size, resize_screen};
+mod search;
+pub(super) use search::Search;
 use std::{collections::VecDeque, num::NonZeroU16, sync::Arc};
 use vt100::{
     Parser, Screen,

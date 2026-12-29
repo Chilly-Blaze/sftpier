@@ -121,6 +121,9 @@ impl View {
             self.zoom(hwnd, steps);
         } else {
             self.selection = None;
+            if let Some(search) = &mut self.search {
+                search.moved();
+            }
             self.viewport.scroll(&mut self.parser, steps as isize * 3);
             invalidate(hwnd);
         }
@@ -199,6 +202,9 @@ impl View {
             && matches!(self.state, State::Running(_))
         {
             self.selection = None;
+            if let Some(search) = &mut self.search {
+                search.moved();
+            }
             self.viewport.bottom(&mut self.parser);
             if data == [0x0c] {
                 self.viewport.request_clear(self.parser.screen());
@@ -224,6 +230,9 @@ impl View {
                     self.drag = Some((bar.thumb.bottom - bar.thumb.top) / 2);
                 }
                 if let Some(grip) = self.drag {
+                    if let Some(search) = &mut self.search {
+                        search.moved();
+                    }
                     self.viewport.seek(&mut self.parser, bar.position(y - grip));
                     return;
                 }
