@@ -175,6 +175,7 @@ struct View {
     fonts: Fonts,
     high_surrogate: Option<u16>,
     selection: Option<(Position, Position)>,
+    drag: Option<i32>,
     wheel_delta: i32,
     restart_delay: Duration,
 }
@@ -200,6 +201,7 @@ impl View {
             fonts: Fonts::new(hwnd, 15),
             high_surrogate: None,
             selection: None,
+            drag: None,
             wheel_delta: 0,
             restart_delay: RESTART_DELAY,
         }
@@ -237,6 +239,7 @@ impl View {
     unsafe fn start(&mut self, hwnd: HWND) {
         self.shell = None;
         self.wheel_delta = 0;
+        self.drag = None;
         let mut bounds = RECT::default();
         GetClientRect(hwnd, &mut bounds);
         let size = self.fonts.grid(&bounds);
@@ -375,6 +378,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         let view = &mut *view;
                         view.pending_copy = None;
                         view.viewport.trim(&mut view.parser);
+                        invalidate(hwnd);
                     }
                     _ => {
                         view.restart_delay = RESTART_DELAY;
@@ -437,21 +441,23 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 SetFocus(hwnd);
                 SetCapture(hwnd);
                 let mut view = cell.borrow_mut();
-                let pos = view.position(lp);
-                view.selection = Some((pos, pos));
+                view.mouse(hwnd, lp, true);
                 invalidate(hwnd);
                 return 0;
             }
             WM_MOUSEMOVE if GetCapture() == hwnd => {
-                let pos = view.position(lp);
-                if let Some((_, end)) = &mut view.selection {
-                    *end = pos;
-                }
+                view.mouse(hwnd, lp, false);
                 invalidate(hwnd);
                 return 0;
             }
             WM_LBUTTONUP if GetCapture() == hwnd => {
+                drop(view);
                 ReleaseCapture();
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                view.drag = None;
+                invalidate(hwnd);
                 return 0;
             }
             WM_RBUTTONDOWN if (lp >> 16) as i16 as i32 >= scale(hwnd, 37) => {
@@ -533,6 +539,19 @@ mod tests {
         let top = view.screen(&terminal);
         assert_eq!(top.contents(), "行 10\n行 11\n行 12\n行 13");
         assert_eq!(top.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(2));
+        for index in [50_000, 99_935, 99_936, 99_999, 100_000, 0] {
+            view.seek(&mut terminal, index);
+            assert_eq!(view.range(&terminal), (index, 100_000));
+            let first = if index == 100_000 {
+                "next".to_owned()
+            } else {
+                format!("行 {}", index + 10)
+            };
+            assert_eq!(
+                view.screen(&terminal).contents().lines().next(),
+                Some(first.as_str())
+            );
+        }
         let all = copied(&terminal);
         assert_eq!(all.lines().count(), 100_003);
         assert!(all.starts_with("行 10\r\n行 11\r\n"));

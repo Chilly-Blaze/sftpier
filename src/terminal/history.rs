@@ -376,6 +376,54 @@ impl Viewport {
         }
     }
 
+    // Use storage rows as the scrollbar scale. Only the group under the
+    // thumb needs reflow, even when jumping across the entire archive.
+    pub fn range(&self, parser: &Parser<Replies>) -> (usize, usize) {
+        let screen = parser.screen();
+        if screen.alternate_screen() {
+            return (0, 0);
+        }
+        let history = &parser.callbacks().history;
+        let len = history.rows.len();
+        let max = len + history.native_len(screen);
+        let mut top = len - self.offset;
+        if self.offset == 0 {
+            top = max - screen.scrollback();
+        } else if self.skip != 0 {
+            let mut group = String::new();
+            let end = history.group(top, &mut group);
+            let height = basic_formatted_rows(&group, screen.size().1.get()).count();
+            top += self.skip * (end - top) / height;
+        }
+        (top, max)
+    }
+
+    pub fn seek(&mut self, parser: &mut Parser<Replies>, top: usize) {
+        let (screen, callbacks) = parser.screen_and_callbacks_mut();
+        if screen.alternate_screen() {
+            return;
+        }
+        let history = &callbacks.history;
+        let len = history.rows.len();
+        if top >= len {
+            self.offset = 0;
+            self.skip = 0;
+            self.page = None;
+            screen.set_scrollback(history.native_len(screen).saturating_sub(top - len));
+            return;
+        }
+        let start = history.group_start(top + 1);
+        self.offset = len - start;
+        self.skip = 0;
+        if top != start {
+            let mut group = String::new();
+            let end = history.group(start, &mut group);
+            let height = basic_formatted_rows(&group, screen.size().1.get()).count();
+            self.skip = (top - start) * height / (end - start);
+        }
+        self.render(parser);
+    }
+
     pub fn scroll(&mut self, parser: &mut Parser<Replies>, delta: isize) {
         let (screen, callbacks) = parser.screen_and_callbacks_mut();
         if screen.alternate_screen() {

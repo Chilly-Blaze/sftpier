@@ -4,7 +4,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use windows_sys::Win32::{
     Foundation::*,
     System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT},
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::WHEEL_DELTA},
+    UI::{
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::{GetClientRect, WHEEL_DELTA},
+    },
 };
 
 pub(super) struct PendingCopy {
@@ -205,7 +208,36 @@ impl View {
         }
     }
 
-    pub(super) fn position(&self, lp: LPARAM) -> Position {
+    pub(super) unsafe fn mouse(&mut self, hwnd: HWND, lp: LPARAM, down: bool) {
+        let x = lp as i16 as i32;
+        let y = (lp >> 16) as i16 as i32;
+        if down || self.drag.is_some() {
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds);
+            if let Some(bar) = self.scrollbar(&bounds) {
+                if down && x >= bar.track.left && (bar.track.top..bar.track.bottom).contains(&y) {
+                    self.selection = None;
+                    if (bar.thumb.top..bar.thumb.bottom).contains(&y) {
+                        self.drag = Some(y - bar.thumb.top);
+                        return;
+                    }
+                    self.drag = Some((bar.thumb.bottom - bar.thumb.top) / 2);
+                }
+                if let Some(grip) = self.drag {
+                    self.viewport.seek(&mut self.parser, bar.position(y - grip));
+                    return;
+                }
+            }
+        }
+        let pos = self.position(lp);
+        if down {
+            self.selection = Some((pos, pos));
+        } else if let Some((_, end)) = &mut self.selection {
+            *end = pos;
+        }
+    }
+
+    fn position(&self, lp: LPARAM) -> Position {
         let (rows, cols) = self.parser.screen().size();
         let x = lp as i16 as i32 - self.fonts.left;
         let y = (lp >> 16) as i16 as i32 - self.fonts.top;

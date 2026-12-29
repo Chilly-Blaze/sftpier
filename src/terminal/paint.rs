@@ -268,7 +268,47 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     DeleteObject(pen);
 }
 
+pub(super) struct Scrollbar {
+    pub track: RECT,
+    pub thumb: RECT,
+    max: usize,
+}
+
+impl Scrollbar {
+    pub fn position(&self, y: i32) -> usize {
+        let travel = self.track.bottom - self.track.top - (self.thumb.bottom - self.thumb.top);
+        let offset = (y - self.track.top).clamp(0, travel);
+        (offset as usize * self.max + travel as usize / 2) / travel as usize
+    }
+}
+
 impl View {
+    pub(super) fn scrollbar(&self, rect: &RECT) -> Option<Scrollbar> {
+        let (top, max) = self.viewport.range(&self.parser);
+        let margin = self.fonts.left;
+        let track = RECT {
+            left: rect.right - margin,
+            right: rect.right,
+            top: self.fonts.top,
+            bottom: rect.bottom - margin / 2,
+        };
+        let height = track.bottom - track.top;
+        if max == 0 || height < margin || self.status().is_some() {
+            return None;
+        }
+        let rows = usize::from(self.parser.screen().size().0.get());
+        let size = (height as usize * rows / (rows + max)) as i32;
+        let size = size.clamp((2 * margin).min(height / 2), height - 1);
+        let y = track.top + ((height - size) as usize * top + max / 2).div_euclid(max) as i32;
+        let thumb = RECT {
+            left: track.left + margin / 4,
+            right: track.right - margin / 4,
+            top: y,
+            bottom: y + size,
+        };
+        Some(Scrollbar { track, thumb, max })
+    }
+
     pub(super) unsafe fn paint(&self, hwnd: HWND, target: HDC) {
         let mut rect = RECT::default();
         GetClientRect(hwnd, &mut rect);
@@ -456,5 +496,19 @@ impl View {
             }
         }
         RestoreDC(dc, saved);
+        if let Some(bar) = self.scrollbar(&rect) {
+            let rail = RECT {
+                top: bar.track.top,
+                bottom: bar.track.bottom,
+                ..bar.thumb
+            };
+            let tint = if self.drag.is_some() {
+                ROSE
+            } else {
+                rgb(0xe5, 0xa2, 0xb7)
+            };
+            rounded(dc, rail, s(6), HEADER, HEADER);
+            rounded(dc, bar.thumb, s(6), tint, tint);
+        }
     }
 }
