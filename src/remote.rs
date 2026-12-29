@@ -176,10 +176,15 @@ impl Remote {
     }
 
     fn browse(&mut self, path: &str) -> Result<Directory> {
-        let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Invalid UTF-8 panics in upstream ssh2, and yields an empty path
+        // in the package-local build. Neither is a usable remote path.
+        let resolved = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.sftp.realpath(Path::new(path))
-        }))
-        .map_err(|_| failure("服务器返回的远程路径无法以 UTF-8 表示。"))??;
+        })) {
+            Ok(Ok(path)) if !path.as_os_str().is_empty() => path,
+            Ok(Err(error)) => return Err(error.into()),
+            _ => return Err(failure("服务器返回的远程路径无法以 UTF-8 表示。")),
+        };
         // Older profiles have no platform field, so also recognize a drive path
         // when the server itself returns one without a leading slash.
         let raw = resolved.to_str().unwrap_or_default();
