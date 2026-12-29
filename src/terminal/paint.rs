@@ -1,4 +1,4 @@
-use super::{BOTTOM, COPY_ALL, OPEN, RIGHT, View, shell::Size};
+use super::{BOTTOM, BUTTONS, COPY_ALL, OPEN, RESET, RIGHT, TRIM, View, shell::Size};
 use crate::win::*;
 use std::{num::NonZeroU16, ptr::null_mut};
 use vt100::{Cell, Color};
@@ -221,6 +221,28 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
         LineTo(dc, x + s(3), y - s(7));
         LineTo(dc, x + s(3), y - s(4));
         RoundRect(dc, x - s(4), y - s(4), x + s(7), y + s(8), s(3), s(3));
+    } else if id == TRIM {
+        for sign in [-1, 1] {
+            let cy = y + sign * s(4);
+            Ellipse(dc, x - s(8), cy - s(3), x - s(2), cy + s(3));
+            MoveToEx(dc, x - s(3), y + sign * s(2), null_mut());
+            LineTo(dc, x + s(8), y - sign * s(6));
+        }
+    } else if id == RESET {
+        Arc(
+            dc,
+            x - s(7),
+            y - s(7),
+            x + s(7),
+            y + s(7),
+            x - s(7),
+            y + s(3),
+            x - s(7),
+            y - s(3),
+        );
+        MoveToEx(dc, x - s(7), y - s(7), null_mut());
+        LineTo(dc, x - s(7), y - s(2));
+        LineTo(dc, x - s(1), y - s(2));
     } else if id == RIGHT || id == BOTTOM {
         let edge = RECT {
             left: x - s(8),
@@ -285,13 +307,16 @@ impl View {
             },
             BORDER,
         );
-        prompt(dc, hwnd, s(13), s(18));
-        if rect.right >= s(212) {
+        let title_right = rect.right - s(32) * BUTTONS.len() as i32 - s(7);
+        if title_right >= s(32) {
+            prompt(dc, hwnd, s(13), s(18));
+        }
+        if title_right >= s(77) {
             paint_text(
                 dc,
                 &mut RECT {
                     left: s(37),
-                    right: rect.right - s(135),
+                    right: title_right,
                     bottom: s(37),
                     ..rect
                 },

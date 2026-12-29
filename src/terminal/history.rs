@@ -14,6 +14,7 @@ const HISTORY: usize = 100_000;
 pub(super) const HOT_ROWS: usize = 64;
 // Bound the work even for a server streaming a single unterminated line.
 const GROUP: usize = 64;
+const RESET_ATTRS: &str = "\x1b[0m";
 
 pub(super) struct History {
     rows: VecDeque<Arc<str>>,
@@ -21,6 +22,9 @@ pub(super) struct History {
     blank: Screen,
     // Absolute position of the next archived row, including evicted rows.
     tail: usize,
+    // vt100 can only clear its entire scrollback. Ignore a trimmed prefix
+    // until these rows are evicted or the grid is reflowed.
+    discard: usize,
 }
 
 impl Default for History {
@@ -32,12 +36,17 @@ impl Default for History {
                 .screen()
                 .clone(),
             tail: 0,
+            discard: 0,
         }
     }
 }
 
 impl History {
     pub fn push(&mut self, row: RowContents<'_>) {
+        if self.discard != 0 {
+            self.discard -= 1;
+            return;
+        }
         let mut state = Default::default();
         self.scratch.clear();
         row.write_formatted_basic(&mut self.scratch, &mut state)
@@ -83,7 +92,7 @@ impl History {
         loop {
             let row = &self.rows[end];
             text.push_str(row.trim_end_matches('\n'));
-            text.push_str("\x1b[0m");
+            text.push_str(RESET_ATTRS);
             end += 1;
             if self.boundary(end) {
                 return end;
@@ -91,19 +100,93 @@ impl History {
         }
     }
 
+    fn trim_wrapped(&mut self, skip: usize, cols: NonZeroU16) {
+        // Match render's wrapping, including the resets inserted by group().
+        // Only the first retained storage row can need a new initial colour.
+        let mut group = String::new();
+        self.group(0, &mut group);
+        let mut cut: usize = basic_formatted_rows(&group, cols.get())
+            .take(skip)
+            .map(str::len)
+            .sum();
+        while let Some(row) = self.rows.front_mut() {
+            let len = row.len() + RESET_ATTRS.len();
+            if cut < len {
+                if cut != 0 {
+                    let mut attrs = Parser::new(NonZeroU16::MIN, cols, 0);
+                    attrs.process(&row.as_bytes()[..cut]);
+                    *row = Arc::from(attrs.screen().attributes_formatted() + &row[cut..]);
+                }
+                break;
+            }
+            self.rows.pop_front();
+            cut -= len;
+        }
+    }
+
+    fn native_len(&self, screen: &Screen) -> usize {
+        screen.scrollback_len().saturating_sub(self.discard)
+    }
+
+    // Growing a vt100 grid pulls scrollback into the display. Stop at the
+    // trim boundary before growing any further, even behind a full-screen app.
+    fn pull_retained(&self, screen: &mut Screen, limit: NonZeroU16) -> bool {
+        let (rows, cols) = screen.size();
+        let end = rows.saturating_add(self.native_len(screen) as u16);
+        if end > limit {
+            return false;
+        }
+        screen.set_size(end, cols);
+        screen.clear_scrollback();
+        true
+    }
+
+    pub fn prepare_growth(&mut self, screen: &mut Screen, rows: NonZeroU16) {
+        if self.discard == 0 || rows <= screen.size().0 {
+            return;
+        }
+        if !screen.alternate_screen() {
+            if self.pull_retained(screen, rows) {
+                self.discard = 0;
+            }
+            return;
+        }
+        // DEC mode 47 switches grids without clearing either one. Keep these
+        // local sequences out of the live decoder's partial SSH input.
+        let mut local = Parser::new(NonZeroU16::MIN, NonZeroU16::MIN, 0);
+        std::mem::swap(screen, local.screen_mut());
+        local.process(b"\x1b[?47l");
+        if self.pull_retained(local.screen_mut(), rows) {
+            self.discard = 0;
+        }
+        local.process(b"\x1b[?47h");
+        std::mem::swap(screen, local.screen_mut());
+    }
+
+    pub fn capture(&self, screen: &Screen) -> String {
+        if self.discard == 0 || screen.alternate_screen() {
+            return capture(screen);
+        }
+        let mut retained = screen.clone();
+        self.pull_retained(&mut retained, NonZeroU16::MAX);
+        capture(&retained)
+    }
+
     pub fn take_tail(&mut self, count: usize) -> String {
+        // The reflow replaces native scrollback from the filtered capture.
+        self.discard = 0;
         let start = self.group_start(self.rows.len().saturating_sub(count) + 1);
         self.tail -= self.rows.len() - start;
         let mut text = String::new();
         for row in self.rows.drain(start..) {
             text.push_str(&row);
-            text.push_str("\x1b[0m");
+            text.push_str(RESET_ATTRS);
         }
         text.replace('\n', "\r\n")
     }
 }
 
-pub(super) fn capture(screen: &Screen) -> String {
+fn capture(screen: &Screen) -> String {
     let mut text = String::new();
     screen
         .write_contents_formatted_basic(
@@ -128,7 +211,7 @@ impl Snapshot {
             } else {
                 parser.callbacks().history.rows.clone()
             },
-            live: capture(screen),
+            live: parser.callbacks().history.capture(screen),
         }
     }
 
@@ -163,19 +246,41 @@ impl Viewport {
         parser.screen_mut().set_scrollback(0);
     }
 
+    pub fn trim(&mut self, parser: &mut Parser<Replies>) {
+        let (screen, callbacks) = parser.screen_and_callbacks_mut();
+        if screen.alternate_screen() {
+            return;
+        }
+        let history = &mut callbacks.history;
+        history.rows.drain(..history.rows.len() - self.offset);
+        if self.offset == 0 {
+            if screen.scrollback() == 0 {
+                screen.clear_scrollback();
+            }
+            history.discard = screen.scrollback_len() - screen.scrollback();
+        } else if self.skip != 0 {
+            history.trim_wrapped(self.skip, screen.size().1);
+            self.offset = history.rows.len();
+            self.skip = 0;
+        }
+    }
+
     pub fn process(&mut self, parser: &mut Parser<Replies>, bytes: &[u8]) {
         let old = parser.screen();
         let scroll = old.scrollback();
-        let available = old.scrollback_len() - scroll;
+        let available = parser.callbacks().history.native_len(old) - scroll;
         let before = parser.callbacks().history.tail;
         // CSI 3 J and RIS clear the native history. Observe their effect at
         // the final byte, even if more text follows in the same SSH packet.
         for part in bytes.split_inclusive(|b| matches!(b, b'J' | b'c')) {
-            let had_history = parser.screen().scrollback_len() != 0;
+            let had_history =
+                parser.screen().scrollback_len() != 0 || parser.callbacks().history.discard != 0;
             parser.process(part);
             let screen = parser.screen();
             if had_history && !screen.alternate_screen() && screen.scrollback_len() == 0 {
-                parser.callbacks_mut().history.rows.clear();
+                let history = &mut parser.callbacks_mut().history;
+                history.rows.clear();
+                history.discard = 0;
                 *self = Self::default();
             } else if screen.alternate_screen() {
                 *self = Self::default();
@@ -216,7 +321,7 @@ impl Viewport {
             return;
         }
         let history = &callbacks.history;
-        let native = screen.scrollback_len();
+        let native = history.native_len(screen);
         let len = history.rows.len();
         let cols = screen.size().1.get();
         let mut lines = delta + screen.scrollback() as isize - native as isize - self.skip as isize;
@@ -239,7 +344,7 @@ impl Viewport {
             lines += height;
         }
         if self.offset == 0 {
-            screen.set_scrollback(native.saturating_add_signed(lines));
+            screen.set_scrollback(native.saturating_add_signed(lines.min(0)));
             self.page = None;
         } else {
             self.render(parser);

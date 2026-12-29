@@ -33,6 +33,16 @@ pub const RIGHT: u16 = 137;
 pub const BOTTOM: u16 = 138;
 pub const HIDE: u16 = 139;
 const COPY_ALL: u16 = 140;
+const TRIM: u16 = 141;
+const RESET: u16 = 142;
+const BUTTONS: [(u16, &str); 6] = [
+    (COPY_ALL, "复制全部输出"),
+    (TRIM, "清除可见区域上方的历史"),
+    (RESET, "重置终端"),
+    (RIGHT, "停靠在右侧"),
+    (BOTTOM, "停靠在下方"),
+    (HIDE, "隐藏终端"),
+];
 
 type Position = (u16, u16);
 const RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -97,6 +107,7 @@ fn resize_screen(parser: &mut vt100::Parser<Replies>, size: Size) {
     let (screen, callbacks) = parser.screen_and_callbacks_mut();
     let (rows, cols) = screen.size();
     if screen.alternate_screen() || (size.cols == cols && size.rows <= rows) {
+        callbacks.history.prepare_growth(screen, size.rows);
         parser.set_size(size.rows, size.cols);
         return;
     }
@@ -104,9 +115,10 @@ fn resize_screen(parser: &mut vt100::Parser<Replies>, size: Size) {
     let scrollback = screen.scrollback();
     screen.set_scrollback(0);
     let (row, col) = screen.cursor_position();
-    let contents = history::capture(screen);
+    let contents = callbacks.history.capture(screen);
     let blank_lines = "\n".repeat(usize::from(rows.get() - row - 1));
     let Some(lines) = contents.strip_suffix(&blank_lines) else {
+        callbacks.history.prepare_growth(screen, size.rows);
         parser.set_size(size.rows, size.cols);
         return;
     };
@@ -169,12 +181,7 @@ struct View {
 
 impl View {
     unsafe fn new(hwnd: HWND, profile: &Profile, base: &Path) -> Self {
-        for (id, caption) in [
-            (COPY_ALL, "复制全部输出"),
-            (RIGHT, "停靠在右侧"),
-            (BOTTOM, "停靠在下方"),
-            (HIDE, "隐藏终端"),
-        ] {
+        for (id, caption) in BUTTONS {
             button(hwnd, id, caption);
         }
         Self {
@@ -205,13 +212,15 @@ impl View {
             return;
         }
         let s = |n| scale(hwnd, n);
-        for (id, x) in [(COPY_ALL, 131), (RIGHT, 99), (BOTTOM, 67), (HIDE, 35)] {
+        let spacing = ((bounds.right - s(8)) / BUTTONS.len() as i32).clamp(1, s(32));
+        let width = (spacing - s(4)).max(1);
+        for (index, (id, _)) in BUTTONS.into_iter().rev().enumerate() {
             SetWindowPos(
                 GetDlgItem(hwnd, id.into()),
                 null_mut(),
-                bounds.right - s(x),
+                bounds.right - s(7) - width - index as i32 * spacing,
                 s(5),
-                s(28),
+                width,
                 s(27),
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
@@ -230,6 +239,8 @@ impl View {
     }
 
     unsafe fn start(&mut self, hwnd: HWND) {
+        self.shell = None;
+        self.wheel_delta = 0;
         let mut bounds = RECT::default();
         GetClientRect(hwnd, &mut bounds);
         let size = self.fonts.grid(&bounds);
@@ -361,8 +372,19 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         && let Ok(mut view) = cell.try_borrow_mut()
     {
         match msg {
-            WM_COMMAND if wp as u16 == COPY_ALL => {
-                view.copy_all();
+            WM_COMMAND if matches!(wp as u16, COPY_ALL | TRIM | RESET) => {
+                match wp as u16 {
+                    COPY_ALL => view.copy_all(),
+                    TRIM => {
+                        let view = &mut *view;
+                        view.pending_copy = None;
+                        view.viewport.trim(&mut view.parser);
+                    }
+                    _ => {
+                        view.restart_delay = RESTART_DELAY;
+                        view.start(hwnd);
+                    }
+                }
                 drop(view);
                 SetFocus(hwnd);
                 return 0;
@@ -522,6 +544,95 @@ mod tests {
             .to_owned();
         view.resize(&mut terminal, size(8, 6));
         assert!(view.screen(&terminal).contents().starts_with(&first));
+    }
+
+    #[test]
+    fn trim_keeps_the_view_and_later_output_across_both_history_buffers() {
+        for scroll in [0, 1, 17, 63, 64, 65, 150] {
+            let mut terminal = parser(4, 12);
+            let mut view = Viewport::default();
+            let lines = (0..200).map(|n| format!("line {n}")).collect::<Vec<_>>();
+            view.process(&mut terminal, lines.join("\r\n").as_bytes());
+            view.scroll(&mut terminal, scroll);
+            let page = view.screen(&terminal).contents();
+            let kept = lines[196 - scroll as usize..].join("\r\n");
+            view.process(&mut terminal, b"\x1b[?2004h\x1b[3");
+            view.trim(&mut terminal);
+            view.scroll(&mut terminal, 500);
+            assert_eq!(view.screen(&terminal).contents(), page);
+            assert_eq!(copied(&terminal), kept);
+            view.process(&mut terminal, b"2m!");
+            assert!(terminal.screen().bracketed_paste());
+            assert_eq!(terminal.screen().cursor_position(), (3, 9));
+            view.resize(&mut terminal, size(6, 9));
+            assert_eq!(copied(&terminal), format!("{kept}!"));
+            view.bottom(&mut terminal);
+            view.trim(&mut terminal);
+            assert_eq!(
+                copied(&terminal),
+                terminal.screen().contents().replace('\n', "\r\n")
+            );
+        }
+    }
+
+    #[test]
+    fn trim_does_not_rearchive_discarded_native_rows() {
+        let mut terminal = parser(3, 12);
+        let mut view = Viewport::default();
+        view.process(&mut terminal, b"old\r\n".repeat(90).as_slice());
+        view.process(&mut terminal, b"first\r\nsecond\r\nthird\r\nfourth");
+        view.scroll(&mut terminal, 1);
+        view.trim(&mut terminal);
+        view.process(&mut terminal, &b"\r\nnext".repeat(70));
+        assert_eq!(view.screen(&terminal).contents(), "first\nsecond\nthird");
+        assert_eq!(
+            copied(&terminal),
+            format!(
+                "first\r\nsecond\r\nthird\r\nfourth{}",
+                "\r\nnext".repeat(70)
+            )
+        );
+    }
+
+    #[test]
+    fn growing_a_full_screen_app_cannot_restore_trimmed_history() {
+        let mut terminal = parser(3, 12);
+        let mut view = Viewport::default();
+        view.process(&mut terminal, b"old\r\nold\r\nkeep\r\n1\r\n2\r\n3");
+        view.scroll(&mut terminal, 1);
+        view.trim(&mut terminal);
+        view.process(&mut terminal, b"\x1b[?1049happ\x1b[3");
+        view.resize(&mut terminal, size(8, 12));
+        view.process(&mut terminal, b"2m!");
+        assert_eq!(copied(&terminal), "app!");
+        view.process(&mut terminal, b"\x1b[?1049l");
+        assert_eq!(copied(&terminal), "keep\r\n1\r\n2\r\n3");
+    }
+
+    #[test]
+    fn trim_inside_rewrapped_history_keeps_colour_and_soft_breaks() {
+        let mut terminal = parser(4, 16);
+        let mut view = Viewport::default();
+        let line = "中文 abcdefghijklmnopqrstuvwxyz";
+        view.process(
+            &mut terminal,
+            format!("\x1b[31m{line}\x1b[0m\r\n").repeat(300).as_bytes(),
+        );
+        view.resize(&mut terminal, size(4, 9));
+        view.scroll(&mut terminal, 2000);
+        view.scroll(&mut terminal, -6);
+        let page = view.screen(&terminal).contents();
+        view.trim(&mut terminal);
+        view.scroll(&mut terminal, 100);
+        assert_eq!(view.screen(&terminal).contents(), page);
+        assert_eq!(
+            view.screen(&terminal).cell(0, 0).unwrap().fgcolor(),
+            vt100::Color::Idx(1)
+        );
+        let expected = format!("nopqrstuvwxyz{}", format!("\r\n{line}").repeat(298));
+        assert_eq!(copied(&terminal), expected);
+        view.resize(&mut terminal, size(4, 32));
+        assert_eq!(copied(&terminal), expected);
     }
 
     #[test]
