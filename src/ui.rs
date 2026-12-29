@@ -247,7 +247,8 @@ impl App {
     }
 
     unsafe fn layout(&self, hwnd: HWND) {
-        let rect = self.terminal.layout(hwnd, self.filtering);
+        let mut placements = Vec::with_capacity(12);
+        let rect = self.terminal.layout(hwnd, self.filtering, &mut placements);
         let s = |n| scale(hwnd, n);
         let w = (rect.right - s(56)).max(1);
         let t = (self.entered.elapsed().as_secs_f32() / 0.16).min(1.0);
@@ -257,18 +258,6 @@ impl App {
             0
         };
         let mut right = rect.right - s(28);
-        // Paint only after all siblings have reached their new positions.
-        let move_control = |control, x, y, width, height| {
-            SetWindowPos(
-                control,
-                null_mut(),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
-            );
-        };
         let remote = self.directory.is_some();
         let (field, buttons) = if remote {
             (self.path, &self.remote_buttons)
@@ -277,14 +266,29 @@ impl App {
         };
         for &(button, width) in buttons.iter().rev() {
             right -= s(width);
-            move_control(button, right, s(105), s(width), s(35));
+            placements.push((button, right, s(105), s(width), s(35)));
             right -= s(8);
         }
-        move_control(field, s(28), s(107), (right - s(28)).max(1), s(31));
+        placements.push((field, s(28), s(107), (right - s(28)).max(1), s(31)));
         let top = 151;
         let footer = if remote { 105 } else { 20 };
         let list_height = (rect.bottom - s(top + footer) - dy).max(1);
-        move_control(self.list, s(28), s(top) + dy, w, list_height);
+        placements.push((self.list, s(28), s(top) + dy, w, list_height));
+        placements.push((self.progress_bar, s(28), s(95), w, s(4)));
+        let status_left = if remote { s(206) } else { s(160) };
+        placements.push((
+            self.status,
+            status_left,
+            s(66),
+            (rect.right - s(28) - status_left).max(1),
+            s(26),
+        ));
+        if remote {
+            placements.push((self.metrics, s(28), rect.bottom - s(97), w, s(79)));
+            placements.push((self.filter, rect.right - s(306), s(31), s(232), s(23)));
+            placements.push((self.close_filter, rect.right - s(65), s(30), s(25), s(25)));
+        }
+        place_controls(&placements);
         let widths = if remote {
             let narrow = w < s(548);
             let time = s(if narrow { 155 } else { 176 });
@@ -295,27 +299,16 @@ impl App {
             vec![w * 36 / 100, w * 39 / 100, w * 25 / 100 - s(19)]
         };
         for (index, width) in widths.into_iter().enumerate() {
-            SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, width.max(75) as isize);
-        }
-        move_control(self.progress_bar, s(28), s(95), w, s(4));
-        let status_left = if remote { s(206) } else { s(160) };
-        move_control(
-            self.status,
-            status_left,
-            s(66),
-            (rect.right - s(28) - status_left).max(1),
-            s(26),
-        );
-        if remote {
-            move_control(self.metrics, s(28), rect.bottom - s(97), w, s(79));
-            move_control(self.filter, rect.right - s(306), s(31), s(232), s(23));
-            move_control(self.close_filter, rect.right - s(65), s(30), s(25), s(25));
+            let width = width.max(75) as isize;
+            if SendMessageW(self.list, LVM_GETCOLUMNWIDTH, index, 0) != width {
+                SendMessageW(self.list, LVM_SETCOLUMNWIDTH, index, width);
+            }
         }
         RedrawWindow(
             hwnd,
             std::ptr::null(),
             null_mut(),
-            RDW_INVALIDATE | RDW_ALLCHILDREN,
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
         );
     }
 
@@ -1825,12 +1818,20 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         match msg {
             WM_SETCURSOR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CANCELMODE
             | WM_CAPTURECHANGED
-                if app.terminal.mouse(hwnd, msg, lp) =>
+                if app.terminal.mouse(hwnd, msg, wp, lp) =>
             {
                 if msg == WM_SETCURSOR {
                     return 1;
                 }
                 app.layout(hwnd);
+                // Synchronous WM_PAINT and list custom draw need to borrow App.
+                drop(app);
+                RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    null_mut(),
+                    RDW_UPDATENOW | RDW_ALLCHILDREN,
+                );
                 return 0;
             }
             WM_ACTIVATE

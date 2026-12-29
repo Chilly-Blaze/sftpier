@@ -234,6 +234,42 @@ pub(super) struct Viewport {
     offset: usize,
     skip: usize,
     page: Option<Parser>,
+    clear: Option<ClearRequest>,
+}
+
+// Readline normally homes the cursor before erasing the display. Remember
+// where the input started, but wait for the remote erase before scrolling.
+struct ClearRequest {
+    rows: u16,
+    prefix: [u8; 3],
+}
+
+impl ClearRequest {
+    fn process(&mut self, parser: &mut Parser<Replies>, part: &[u8]) -> bool {
+        // Keep only the last three bytes before J across SSH packet boundaries.
+        let body = part.strip_suffix(b"J").unwrap_or(part);
+        let count = body.len().min(self.prefix.len());
+        self.prefix.rotate_left(count);
+        self.prefix[3 - count..].copy_from_slice(&body[body.len() - count..]);
+        parser.process(body);
+        if parser.screen().alternate_screen() || body.contains(&b'\n') {
+            parser.process(&part[body.len()..]);
+            return true;
+        }
+        if body.len() == part.len() {
+            return false;
+        }
+        let from_home = parser.screen().cursor_position() == (0, 0)
+            && (self.prefix.ends_with(b"\x1b[") || self.prefix == *b"\x1b[0");
+        if self.prefix == *b"\x1b[2" || from_home {
+            // ESC cancels the incomplete ED. Scroll the completed rows into
+            // vt100's normal history, then erase while preserving the cursor.
+            parser.process(format!("\x1b[{}S\x1b[2J", self.rows).as_bytes());
+        } else {
+            parser.process(b"J");
+        }
+        true
+    }
 }
 
 impl Viewport {
@@ -242,8 +278,27 @@ impl Viewport {
     }
 
     pub fn bottom(&mut self, parser: &mut Parser<Replies>) {
-        *self = Self::default();
+        // Further typing can arrive before the SSH reply to Ctrl+L.
+        self.offset = 0;
+        self.skip = 0;
+        self.page = None;
         parser.screen_mut().set_scrollback(0);
+    }
+
+    pub fn request_clear(&mut self, screen: &Screen) {
+        if screen.alternate_screen() || self.clear.is_some() {
+            return;
+        }
+        let mut rows = screen.cursor_position().0;
+        while rows > 0 && screen.row_wrapped(rows - 1) {
+            rows -= 1;
+        }
+        if rows > 0 {
+            self.clear = Some(ClearRequest {
+                rows,
+                prefix: [0; 3],
+            });
+        }
     }
 
     pub fn trim(&mut self, parser: &mut Parser<Replies>) {
@@ -275,7 +330,13 @@ impl Viewport {
         for part in bytes.split_inclusive(|b| matches!(b, b'J' | b'c')) {
             let had_history =
                 parser.screen().scrollback_len() != 0 || parser.callbacks().history.discard != 0;
-            parser.process(part);
+            if let Some(clear) = &mut self.clear {
+                if clear.process(parser, part) {
+                    self.clear = None;
+                }
+            } else {
+                parser.process(part);
+            }
             let screen = parser.screen();
             if had_history && !screen.alternate_screen() && screen.scrollback_len() == 0 {
                 let history = &mut parser.callbacks_mut().history;

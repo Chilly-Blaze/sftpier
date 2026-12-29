@@ -214,17 +214,13 @@ impl View {
         let s = |n| scale(hwnd, n);
         let spacing = ((bounds.right - s(8)) / BUTTONS.len() as i32).clamp(1, s(32));
         let width = (spacing - s(4)).max(1);
-        for (index, (id, _)) in BUTTONS.into_iter().rev().enumerate() {
-            SetWindowPos(
-                GetDlgItem(hwnd, id.into()),
-                null_mut(),
-                bounds.right - s(7) - width - index as i32 * spacing,
-                s(5),
-                width,
-                s(27),
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-        }
+        let mut left = bounds.right - s(7) - width - (BUTTONS.len() as i32 - 1) * spacing;
+        let buttons = BUTTONS.map(|(id, _)| {
+            let x = left;
+            left += spacing;
+            (GetDlgItem(hwnd, id.into()), x, s(5), width, s(27))
+        });
+        place_controls(&buttons);
         let size = self.fonts.grid(&bounds);
         if self.shell.is_none() && matches!(self.state, State::Starting) {
             self.start(hwnd);
@@ -348,7 +344,7 @@ pub unsafe fn dispatch(parent: HWND, msg: &MSG) -> bool {
     if GetDlgCtrlID(msg.hwnd) != VIEW as i32 {
         return false;
     }
-    if msg.message == WM_KEYDOWN {
+    if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
         if DispatchMessageW(msg) == 0 {
             TranslateMessage(msg);
         }
@@ -401,6 +397,12 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             WM_DPICHANGED_AFTERPARENT => {
                 view.fonts = Fonts::new(hwnd, view.fonts.size);
                 view.resize(hwnd);
+                RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
                 return 0;
             }
             WM_PAINT => {
@@ -468,8 +470,15 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 return 0;
             }
             WM_KEYDOWN => return view.key(hwnd, wp as u16) as isize,
-            WM_CHAR => {
-                view.character(hwnd, wp as u16);
+            WM_SYSKEYDOWN if lp & (1 << 29) != 0 && view.alt_navigation(hwnd, wp as u16) => {
+                return 1;
+            }
+            // Let TranslateMessage apply the active layout and Shift. Windows
+            // reserves Alt+Space for the window menu and sends AltGr as WM_CHAR.
+            WM_CHAR | WM_SYSCHAR
+                if msg == WM_CHAR || (lp & (1 << 29) != 0 && wp != VK_SPACE as usize) =>
+            {
+                view.character(hwnd, wp as u16, msg == WM_SYSCHAR);
                 return 0;
             }
             WM_PASTE => {
@@ -544,6 +553,58 @@ mod tests {
             .to_owned();
         view.resize(&mut terminal, size(8, 6));
         assert!(view.screen(&terminal).contents().starts_with(&first));
+    }
+
+    #[test]
+    fn ctrl_l_scrolls_output_before_the_shell_redraws_the_input() {
+        for clear in ["\x1b[H\x1b[2J", "\x1b[1;1H\x1b[J", "\x1b[2J\x1b[H"] {
+            let mut terminal = parser(5, 10);
+            let mut view = Viewport::default();
+            let history = "previous\r\n".repeat(100);
+            view.process(&mut terminal, history.as_bytes());
+            view.process(
+                &mut terminal,
+                "\x1b[32m中文123456789\x1b[0m\r\n$ abcdefghijk".as_bytes(),
+            );
+            let before = copied(&terminal);
+            view.request_clear(terminal.screen());
+            for byte in clear.bytes() {
+                // Typing before a split SSH reply finishes also jumps to bottom.
+                view.bottom(&mut terminal);
+                view.process(&mut terminal, &[byte]);
+            }
+            view.process(&mut terminal, b"$ abcdefghijk");
+            assert_eq!(terminal.screen().contents(), "$ abcdefghijk");
+            assert_eq!(copied(&terminal), before);
+            view.scroll(&mut terminal, 2);
+            let screen = view.screen(&terminal);
+            assert_eq!(screen.contents(), "中文123456789\n$ abcdefghijk");
+            assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(2));
+            view.bottom(&mut terminal);
+            view.resize(&mut terminal, size(7, 16));
+            assert_eq!(copied(&terminal), before);
+        }
+    }
+
+    #[test]
+    fn ctrl_l_waits_for_a_real_clear_on_the_primary_screen() {
+        let mut terminal = parser(4, 12);
+        let mut view = Viewport::default();
+        view.process(&mut terminal, b"one\r\ntwo\r\nthree\r\n$ ");
+        view.request_clear(terminal.screen());
+        view.process(&mut terminal, b"\x1b[H\x1b[2J$ ");
+        assert_eq!(copied(&terminal), "one\r\ntwo\r\nthree\r\n$ ");
+        view.request_clear(terminal.screen());
+        view.process(&mut terminal, b"\x1b[H\x1b[2J$ ");
+        assert_eq!(copied(&terminal), "one\r\ntwo\r\nthree\r\n$ ");
+        view.process(&mut terminal, b"\r\n$ ");
+        view.request_clear(terminal.screen());
+        view.process(&mut terminal, b"echo J\x1b[J");
+        assert_eq!(terminal.screen().contents(), "$ \n$ echo J");
+        view.process(&mut terminal, b"\x1b[?1049hfirst\r\nsecond");
+        view.request_clear(terminal.screen());
+        view.process(&mut terminal, b"\x1b[H\x1b[2Japp\x1b[?1049l");
+        assert_eq!(copied(&terminal), "one\r\ntwo\r\nthree\r\n$ \r\n$ echo J");
     }
 
     #[test]

@@ -319,6 +319,26 @@ pub unsafe fn invalidate(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+// Move siblings as a single operation. The parent redraws the whole group
+// afterwards, so never copy pixels from the previous layout.
+pub type Placement = (HWND, i32, i32, i32, i32);
+
+pub unsafe fn place_controls(controls: &[Placement]) {
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS;
+    let mut batch = BeginDeferWindowPos(controls.len() as i32);
+    for &(control, x, y, width, height) in controls {
+        if batch.is_null() {
+            break;
+        }
+        batch = DeferWindowPos(batch, control, null_mut(), x, y, width, height, flags);
+    }
+    if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+        for &(control, x, y, width, height) in controls {
+            SetWindowPos(control, null_mut(), x, y, width, height, flags);
+        }
+    }
+}
+
 pub unsafe fn register(name: &str, proc: WNDPROC) -> std::io::Result<()> {
     let name = wide(name);
     // Resource 1 is the application icon group in assets/sftpier.rc.

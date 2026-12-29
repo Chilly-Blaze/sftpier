@@ -7,6 +7,8 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+const MK_LBUTTON: WPARAM = 0x0001;
+
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Side {
     #[default]
@@ -127,7 +129,6 @@ impl Dock {
             }
         }
         ShowWindow(self.open, SW_HIDE);
-        self.layout(hwnd, false);
         ShowWindow(self.view, SW_SHOWNA);
         SetFocus(self.view);
     }
@@ -141,9 +142,7 @@ impl Dock {
     }
 
     unsafe fn unexpanded(&mut self, hwnd: HWND, mut rect: RECT, frame: RECT) -> RECT {
-        if self.drag_offset.take().is_some() && GetCapture() == hwnd {
-            ReleaseCapture();
-        }
+        self.end_drag(hwnd);
         let Some(old) = self.expansion.take() else {
             return rect;
         };
@@ -236,7 +235,12 @@ impl Dock {
         rect
     }
 
-    pub unsafe fn layout(&self, hwnd: HWND, filtering: bool) -> RECT {
+    pub unsafe fn layout(
+        &self,
+        hwnd: HWND,
+        filtering: bool,
+        placements: &mut Vec<Placement>,
+    ) -> RECT {
         let files = self.files(hwnd);
         let s = |n| scale(hwnd, n);
         if self.expansion.is_some() {
@@ -246,26 +250,16 @@ impl Dock {
                 Side::Right => (files.right, s(22)),
                 Side::Bottom => (s(28), files.bottom + s(2)),
             };
-            SetWindowPos(
+            placements.push((
                 self.view,
-                null_mut(),
                 x,
                 y,
                 (client.right - s(28) - x).max(1),
                 (client.bottom - s(18) - y).max(1),
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
-            );
+            ));
         } else if self.connected {
             let right = files.right - s(if filtering { 332 } else { 28 });
-            SetWindowPos(
-                self.open,
-                null_mut(),
-                right - s(94),
-                s(25),
-                s(94),
-                s(35),
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW,
-            );
+            placements.push((self.open, right - s(94), s(25), s(94), s(35)));
         }
         files
     }
@@ -320,7 +314,18 @@ impl Dock {
         DeleteObject(pen);
     }
 
-    pub unsafe fn mouse(&mut self, hwnd: HWND, msg: u32, lp: LPARAM) -> bool {
+    unsafe fn end_drag(&mut self, hwnd: HWND) {
+        if self.drag_offset.take().is_none() {
+            return;
+        }
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_COMPOSITED as i32));
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+    }
+
+    pub unsafe fn mouse(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         if self.expansion.is_none() {
             return false;
         }
@@ -347,9 +352,16 @@ impl Dock {
             }
             WM_LBUTTONDOWN if PtInRect(&self.divider(hwnd), point) != 0 => {
                 self.drag_offset = Some(self.side.extent(self.files(hwnd)) - self.side.axis(point));
+                // Buffer the parent and all descendants together only during a drag.
+                let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_COMPOSITED as i32);
                 SetCapture(hwnd);
             }
-            WM_MOUSEMOVE if let Some(offset) = self.drag_offset => {
+            // Moving child windows can itself generate WM_MOUSEMOVE.
+            WM_MOUSEMOVE
+                if wp & MK_LBUTTON != 0
+                    && let Some(offset) = self.drag_offset =>
+            {
                 let mut rect = RECT::default();
                 GetClientRect(hwnd, &mut rect);
                 let total = self.side.extent(rect);
@@ -357,6 +369,9 @@ impl Dock {
                 if space >= self.minimum_pane(hwnd) {
                     let size = (total - self.side.axis(point) - offset)
                         .clamp(self.minimum_pane(hwnd), space);
+                    if total - size == self.side.extent(self.files(hwnd)) {
+                        return false;
+                    }
                     let share = size as f32 / total as f32;
                     let base = if IsZoomed(hwnd) != 0 {
                         1.0 - share
@@ -368,12 +383,8 @@ impl Dock {
                     self.ratios[self.side as usize] = share / base;
                 }
             }
-            WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED
-                if self.drag_offset.take().is_some() =>
-            {
-                if GetCapture() == hwnd {
-                    ReleaseCapture();
-                }
+            WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED if self.drag_offset.is_some() => {
+                self.end_drag(hwnd);
             }
             _ => return false,
         }

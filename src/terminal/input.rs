@@ -147,8 +147,23 @@ impl View {
         true
     }
 
-    pub(super) unsafe fn character(&mut self, hwnd: HWND, unit: u16) {
-        if unit == 13 && matches!(self.state, State::Failed(_)) {
+    pub(super) unsafe fn alt_navigation(&mut self, hwnd: HWND, key: u16) -> bool {
+        let bytes = match key {
+            VK_UP => b"\x1b[1;3A",
+            VK_DOWN => b"\x1b[1;3B",
+            VK_RIGHT => b"\x1b[1;3C",
+            VK_LEFT => b"\x1b[1;3D",
+            VK_HOME => b"\x1b[1;3H",
+            VK_END => b"\x1b[1;3F",
+            VK_DELETE => b"\x1b[3;3~",
+            _ => return false,
+        };
+        self.send(hwnd, bytes.to_vec());
+        true
+    }
+
+    pub(super) unsafe fn character(&mut self, hwnd: HWND, unit: u16, alt: bool) {
+        if !alt && unit == 13 && matches!(self.state, State::Failed(_)) {
             self.start(hwnd);
             return;
         }
@@ -168,7 +183,12 @@ impl View {
             }
             _ => char::from_u32(unit.into()).unwrap_or(char::REPLACEMENT_CHARACTER),
         };
-        self.send(hwnd, ch.encode_utf8(&mut [0; 4]).as_bytes().to_vec());
+        let mut bytes = Vec::with_capacity(5);
+        if alt {
+            bytes.push(0x1b);
+        }
+        bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        self.send(hwnd, bytes);
     }
 
     unsafe fn send(&mut self, hwnd: HWND, data: Vec<u8>) {
@@ -177,6 +197,9 @@ impl View {
         {
             self.selection = None;
             self.viewport.bottom(&mut self.parser);
+            if data == [0x0c] {
+                self.viewport.request_clear(self.parser.screen());
+            }
             let _ = shell.input.send(Input::Bytes(data));
             invalidate(hwnd);
         }
