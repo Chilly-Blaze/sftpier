@@ -93,7 +93,7 @@ pub struct Remote {
     pub(crate) profile: Profile,
     base: PathBuf,
     interrupted: std::cell::Cell<bool>,
-    connection_events: Option<Sender<Event>>,
+    events: Option<Sender<Event>>,
 }
 
 impl Remote {
@@ -114,7 +114,7 @@ impl Remote {
             profile: profile.clone(),
             base: base.to_owned(),
             interrupted: std::cell::Cell::new(false),
-            connection_events: None,
+            events: None,
         })
     }
 
@@ -145,9 +145,9 @@ impl Remote {
         self.interrupt();
         let mut next = Self::open(&self.profile, &self.base, false)?;
         next.platform = self.platform;
-        next.connection_events = self.connection_events.take();
+        next.events = self.events.take();
         *self = next;
-        if let Some(events) = &self.connection_events {
+        if let Some(events) = &self.events {
             let _ = events.send(Event::Connection(true));
         }
         Ok(())
@@ -163,7 +163,7 @@ impl Remote {
         if self.interrupted.replace(true) {
             return;
         }
-        if let Some(events) = &self.connection_events {
+        if let Some(events) = &self.events {
             let _ = events.send(Event::Connection(false));
         }
         unsafe { shutdown(self.session.as_raw_socket() as usize, SD_BOTH) };
@@ -233,7 +233,7 @@ impl Remote {
     pub(crate) fn exists(&self, path: &str) -> Result<bool> {
         match self.sftp.lstat(Path::new(path)) {
             Ok(_) => Ok(true),
-            Err(e) if matches!(e.code(), ErrorCode::SFTP(2 | 10)) => Ok(false),
+            Err(e) if is_missing(&e) => Ok(false),
             Err(e) => Err(e.into()),
         }
     }
@@ -290,9 +290,40 @@ impl Remote {
             Mutation::Delete(names) => {
                 for name in &names {
                     require_leaf(name)?;
+                    if self.platform == Platform::Windows && drive(name) {
+                        return Err(failure("无法删除 Windows 盘符。"));
+                    }
                 }
+                let started = Instant::now();
+                let mut last = started;
+                let mut removed = 0usize;
+                let mut progress = |step: DeleteStep| {
+                    if matches!(step, DeleteStep::Removed) {
+                        removed += 1;
+                    }
+                    let interval = match step {
+                        DeleteStep::Server => Duration::from_secs(1),
+                        _ => Duration::from_millis(250),
+                    };
+                    if last.elapsed() >= interval
+                        && let Some(events) = &self.events
+                    {
+                        let message = match step {
+                            DeleteStep::Server => {
+                                format!("服务器正在删除… · {} 秒", started.elapsed().as_secs())
+                            }
+                            DeleteStep::Checking | DeleteStep::Removed => {
+                                format!("正在删除… · 已删除 {removed} 项")
+                            }
+                        };
+                        let _ = events.send(Event::Deleting(message));
+                        last = Instant::now();
+                    }
+                    Ok(())
+                };
                 for name in &names {
-                    self.delete_tree(&join(directory, name), 0)?;
+                    let path = join(directory, name);
+                    self.remove_entry(&path, 0, DeleteTarget::Selected, &mut progress)?;
                 }
                 let label = if names.len() == 1 {
                     names.into_iter().next().unwrap()
@@ -304,6 +335,7 @@ impl Remote {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn delete_tree(&self, path: &str, depth: u32) -> Result<()> {
         self.delete_tree_checked(path, depth, &mut || Ok(()))
     }
@@ -314,28 +346,64 @@ impl Remote {
         depth: u32,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        check()?;
+        self.remove_entry(path, depth, DeleteTarget::Unknown, &mut |_| check())
+    }
+
+    fn remove_entry(
+        &self,
+        path: &str,
+        depth: u32,
+        kind: DeleteTarget,
+        progress: &mut dyn FnMut(DeleteStep) -> Result<()>,
+    ) -> Result<()> {
+        progress(DeleteStep::Checking)?;
         if depth > 256 {
             return Err(failure("目录嵌套超过 256 层。"));
         }
         let target = Path::new(path);
+        // A file reported by READDIR can be unlinked directly. Always lstat
+        // before descending, even if the listing said it was a directory.
         let mut delete = || -> Result<()> {
-            if self.sftp.lstat(target)?.is_dir() {
-                let (children, skipped) = self.entries_checked(path, check)?;
-                if skipped > 0 {
-                    return Err(failure("目录包含无法删除的文件名。"));
-                }
-                for entry in children {
-                    self.delete_tree_checked(&join(path, &entry.name), depth + 1, check)?;
-                }
-                check()?;
-                self.sftp.rmdir(target)?;
-            } else {
+            if matches!(kind, DeleteTarget::File) || !self.sftp.lstat(target)?.is_dir() {
                 self.sftp.unlink(target)?;
+                return Ok(());
+            }
+            if matches!(kind, DeleteTarget::Selected)
+                && transfer::try_remove_directory(self, path, || {
+                    let _ = progress(DeleteStep::Server);
+                })?
+            {
+                return Ok(());
+            }
+            let (children, skipped) =
+                self.entries_checked(path, &mut || progress(DeleteStep::Checking))?;
+            if skipped > 0 {
+                return Err(failure(format!(
+                    "{path}：目录包含 {skipped} 个无法通过 SFTP 删除的文件名。"
+                )));
+            }
+            for entry in children {
+                let child = if entry.file() {
+                    DeleteTarget::File
+                } else {
+                    DeleteTarget::Unknown
+                };
+                self.remove_entry(&join(path, &entry.name), depth + 1, child, progress)?;
+            }
+            progress(DeleteStep::Checking)?;
+            self.sftp.rmdir(target)?;
+            if matches!(kind, DeleteTarget::Selected) && self.exists(path)? {
+                return Err(failure(format!("删除后远程目录仍存在：{path}")));
             }
             Ok(())
         };
-        delete().map_err(|e| failure(format!("{path}：{e}")))
+        match delete() {
+            // A file may disappear between READDIR and REMOVE (e.g. log rotation).
+            Err(e) if e.downcast_ref::<ssh2::Error>().is_some_and(is_missing) => Ok(()),
+            Err(e) if e.is::<ssh2::Error>() => Err(failure(format!("{path}：{e}"))),
+            Err(e) => Err(e),
+            Ok(()) => progress(DeleteStep::Removed),
+        }
     }
 
     fn copy_tree(
@@ -388,7 +456,14 @@ impl Remote {
     }
 
     pub(crate) fn entries(&self, path: &str) -> Result<(Vec<Entry>, usize)> {
-        self.entries_checked(path, &mut || Ok(()))
+        let (mut entries, skipped) = self.entries_checked(path, &mut || Ok(()))?;
+        entries.sort_by(|a, b| {
+            b.dir()
+                .cmp(&a.dir())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok((entries, skipped))
     }
 
     fn entries_checked(
@@ -430,14 +505,24 @@ impl Remote {
                 stat,
             });
         }
-        entries.sort_by(|a, b| {
-            b.dir()
-                .cmp(&a.dir())
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
-        });
         Ok((entries, skipped))
     }
+}
+
+enum DeleteTarget {
+    Selected,
+    File,
+    Unknown,
+}
+
+enum DeleteStep {
+    Checking,
+    Removed,
+    Server,
+}
+
+fn is_missing(error: &ssh2::Error) -> bool {
+    matches!(error.code(), ErrorCode::SFTP(2 | 10))
 }
 
 pub(crate) fn authenticated_session(
@@ -597,6 +682,7 @@ pub enum Event {
         action: &'static str,
     },
     Progress(Progress),
+    Deleting(String),
     EditOpened(String),
     EditSaved(String),
     EditFinished(String),
@@ -646,7 +732,7 @@ impl Worker {
                     return;
                 }
             };
-            remote.connection_events = Some(outbox.clone());
+            remote.events = Some(outbox.clone());
             let monitor = crate::monitor::Monitor::start(
                 profile,
                 base.clone(),
@@ -944,10 +1030,17 @@ mod tests {
             .mutate(
                 &test_dir,
                 Mutation::Delete(
-                    ["新建.txt", "新建_copy.txt", "新目录", "新目录_copy"]
-                        .into_iter()
-                        .map(String::from)
-                        .collect(),
+                    // A selected entry may already be gone when the worker reaches it.
+                    [
+                        "新建.txt",
+                        "已被移走.txt",
+                        "新建_copy.txt",
+                        "新目录",
+                        "新目录_copy",
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
                 ),
             )
             .unwrap();

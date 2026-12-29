@@ -17,6 +17,8 @@ mod archive;
 mod exec;
 pub mod peer;
 
+pub(crate) use exec::try_remove_directory;
+
 #[derive(Clone, Default)]
 pub struct Stop(Arc<TransferControl>);
 
@@ -499,6 +501,13 @@ fn plan_download(
 }
 
 pub fn local_child(parent: &Path, name: &str) -> Result<PathBuf> {
+    if !valid_windows_leaf(name) {
+        return Err(failure(format!("该远程名称无法在 Windows 中保存：{name}")));
+    }
+    Ok(parent.join(name))
+}
+
+fn valid_windows_leaf(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
@@ -516,16 +525,12 @@ pub fn local_child(parent: &Path, name: &str) -> Result<PathBuf> {
             )
         })
     });
-    if !valid_leaf(name)
-        || reserved
-        || name.ends_with(['.', ' '])
-        || name
+    valid_leaf(name)
+        && !reserved
+        && !name.ends_with(['.', ' '])
+        && !name
             .chars()
             .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-    {
-        return Err(failure(format!("该远程名称无法在 Windows 中保存：{name}")));
-    }
-    Ok(parent.join(name))
 }
 
 fn set_windows_attributes(path: &Path, stat: &FileStat) -> Result<()> {
@@ -866,6 +871,49 @@ mod tests {
         }
         remote.delete_tree(&join("/", &name), 0).unwrap();
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn windows_removal_requires_the_marker_and_uses_literal_paths() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        for path in [
+            "/",
+            "/D:",
+            "/D:/",
+            "/D:/../folder",
+            "/D:/x:stream",
+            "/relative",
+        ] {
+            assert!(exec::windows_remove_command(path, None).is_none(), "{path}");
+        }
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = workspace.join(".work").join(crate::editor::unique_id());
+        fs::create_dir_all(&base)?;
+        let folder = base.join("项目 [1] O'Neil $test");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("child.txt"), b"data")?;
+        let sibling = base.join("项目 1 O'Neil $test");
+        fs::create_dir(&sibling)?;
+        let marker = ".sftpier-test.check";
+        let path = crate::remote::windows_path(folder.to_str().unwrap());
+        let command = exec::windows_remove_command(&path, Some(marker)).unwrap();
+        let run = || {
+            let mut args = command.split_ascii_whitespace();
+            Command::new(args.next().unwrap())
+                .args(args)
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .output()
+        };
+        assert_eq!(run()?.stdout, b"skip");
+        assert!(folder.is_dir());
+        fs::write(folder.join(marker), b"")?;
+        let result = run()?;
+        assert!(result.status.success(), "{result:?}");
+        assert!(!folder.try_exists()?);
+        fs::remove_dir(sibling)?;
+        fs::remove_dir(base)?;
+        Ok(())
     }
 
     #[test]

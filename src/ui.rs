@@ -99,7 +99,6 @@ struct App {
     dragging_out: bool,
     hovered: Option<usize>,
     hover_started: std::time::Instant,
-    status_color: u32,
     fixture_transfer: bool,
     fixture_edit: bool,
     editing: bool,
@@ -107,7 +106,6 @@ struct App {
     edit_failed: bool,
     normal: HFONT,
     title: HFONT,
-    canvas: HBRUSH,
     entered: std::time::Instant,
 }
 
@@ -120,6 +118,7 @@ impl App {
         ShowWindow(list, SW_SHOW);
         // Right aligned, vertically centered, literal text with end ellipsis.
         let status = child(hwnd, "STATIC", "就绪", WS_VISIBLE | 0x4282, 0, STATUS);
+        SetWindowLongPtrW(status, GWLP_USERDATA, MUTED as isize);
         let filter = child(
             hwnd,
             "EDIT",
@@ -214,7 +213,6 @@ impl App {
             transfer_detail: None,
             hovered: None,
             hover_started: std::time::Instant::now(),
-            status_color: MUTED,
             fixture_transfer: std::env::args().nth(3).as_deref() == Some("transfers"),
             fixture_edit: std::env::args().nth(3).as_deref() == Some("edit"),
             editing: false,
@@ -222,7 +220,6 @@ impl App {
             edit_failed: false,
             normal: null_mut(),
             title: null_mut(),
-            canvas: CreateSolidBrush(CANVAS),
             entered: std::time::Instant::now(),
         };
         app.fonts(hwnd);
@@ -322,8 +319,16 @@ impl App {
         );
     }
 
-    unsafe fn status(&mut self, message: &str, color: u32) {
-        self.status_color = color;
+    unsafe fn set_status_color(&self, color: u32) {
+        SetWindowLongPtrW(self.status, GWLP_USERDATA, color as isize);
+    }
+
+    unsafe fn status_color(&self) -> u32 {
+        GetWindowLongPtrW(self.status, GWLP_USERDATA) as u32
+    }
+
+    unsafe fn status(&self, message: &str, color: u32) {
+        self.set_status_color(color);
         label(self.status, message);
         invalidate(self.status);
     }
@@ -355,7 +360,7 @@ impl App {
     unsafe fn populate(&mut self) {
         let filter = text(self.search).trim().to_lowercase();
         let previous = self.profile_index();
-        self.status_color = MUTED;
+        self.set_status_color(MUTED);
         self.filtered.clear();
         SendMessageW(self.list, WM_SETREDRAW, 0, 0);
         SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
@@ -430,7 +435,7 @@ impl App {
     }
 
     unsafe fn start_connection(&mut self, profile: Profile) {
-        self.status_color = MUTED;
+        self.set_status_color(MUTED);
         self.session_name = profile.name.clone();
         self.session = Some(Worker::connect(profile, self.profiles.base.clone()));
         self.busy = true;
@@ -571,7 +576,7 @@ impl App {
 
     unsafe fn directory_status(&mut self) {
         let Some(dir) = &self.directory else { return };
-        self.status_color = if self.edit_failed { FAILURE } else { MUTED };
+        self.set_status_color(if self.edit_failed { FAILURE } else { MUTED });
         let skipped = if dir.skipped == 0 {
             String::new()
         } else {
@@ -639,6 +644,10 @@ impl App {
             return;
         }
         match &event {
+            Event::Deleting(message) => {
+                self.status(message, MUTED);
+                return;
+            }
             Event::Connection(connected) => {
                 self.terminal.set_connected(hwnd, *connected);
                 self.layout(hwnd);
@@ -652,7 +661,7 @@ impl App {
             }
             Event::EditSaved(name) => {
                 self.edit_failed = false;
-                self.status_color = STATUS_TEXT_SUCCESS;
+                self.set_status_color(STATUS_TEXT_SUCCESS);
                 self.edit_status = format!("已回传 · {name}");
                 if self.stop.is_none() {
                     label(self.status, &self.edit_status);
@@ -662,7 +671,7 @@ impl App {
             Event::EditFinished(name) => {
                 self.editing = false;
                 self.edit_failed = false;
-                self.status_color = STATUS_TEXT_SUCCESS;
+                self.set_status_color(STATUS_TEXT_SUCCESS);
                 self.edit_status.clear();
                 self.layout(hwnd);
                 self.selection_changed();
@@ -686,7 +695,7 @@ impl App {
             }
             Event::EditFailed(message) => {
                 self.edit_failed = true;
-                self.status_color = FAILURE;
+                self.set_status_color(FAILURE);
                 self.edit_status.clone_from(message);
                 if self.stop.is_none() {
                     label(self.status, message);
@@ -697,7 +706,7 @@ impl App {
             _ => {}
         }
         self.busy = false;
-        self.status_color = MUTED;
+        self.set_status_color(MUTED);
         self.pulse = None;
         let transferring = self.stop.take().is_some();
         match event {
@@ -800,6 +809,7 @@ impl App {
                 self.selection_changed();
             }
             Event::Connection(_)
+            | Event::Deleting(_)
             | Event::Progress(_)
             | Event::EditConflict(..)
             | Event::EditSaved(_)
@@ -812,7 +822,7 @@ impl App {
                     self.render_directory();
                 }
                 self.selection_changed();
-                self.status(&message, FAILURE);
+                self.status(message.lines().next().unwrap_or("删除中断"), FAILURE);
                 error(hwnd, &message);
             }
             Event::Failed(message) => {
@@ -843,7 +853,7 @@ impl App {
     }
 
     unsafe fn browse(&mut self, path: String) {
-        self.status_color = MUTED;
+        self.set_status_color(MUTED);
         if self.busy || path.is_empty() || path.contains(['\\', '\0']) {
             return;
         }
@@ -882,7 +892,7 @@ impl App {
         {
             return;
         }
-        self.status_color = MUTED;
+        self.set_status_color(MUTED);
         self.transfer_detail = None;
         self.stop = Some(stop);
         self.busy = true;
@@ -1041,7 +1051,7 @@ impl App {
 
     unsafe fn drag_state(&mut self, hwnd: HWND, drag: Option<Option<usize>>) {
         if self.drag != drag {
-            self.status_color = MUTED;
+            self.set_status_color(MUTED);
             self.drag = drag;
             label(
                 self.status,
@@ -1182,7 +1192,13 @@ impl App {
         {
             self.busy = true;
             self.selection_changed();
-            label(self.status, "正在执行远程操作…");
+            let message = match id {
+                REMOVE => "正在删除远程项目…",
+                COPY => "正在复制远程项目…",
+                RENAME => "正在重命名…",
+                _ => "正在新建文件…",
+            };
+            self.status(message, MUTED);
         }
     }
 
@@ -1525,7 +1541,7 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
                 return None;
             }
             if !app.busy {
-                return (app.status_color != FAILURE
+                return (app.status_color() != FAILURE
                     && staged.files.iter().all(|file| file.exists()))
                 .then_some(staged);
             }
@@ -1546,7 +1562,7 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
         return;
     }
     app.clear_progress();
-    if app.status_color != FAILURE {
+    if app.status_color() != FAILURE {
         match result {
             Ok(drop_target::Outcome::Peer(pipe)) => {
                 app.launch_transfer(
@@ -1714,7 +1730,6 @@ impl Drop for App {
         unsafe {
             DeleteObject(self.normal);
             DeleteObject(self.title);
-            DeleteObject(self.canvas);
         }
     }
 }
@@ -1747,6 +1762,14 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             cell.borrow_mut().start_connection(profile);
         }
         return 0;
+    }
+    // SetWindowText can repaint synchronously while App is already borrowed.
+    if msg == WM_CTLCOLORSTATIC && GetDlgCtrlID(lp as HWND) == i32::from(STATUS) {
+        let dc = wp as HDC;
+        SetTextColor(dc, GetWindowLongPtrW(lp as HWND, GWLP_USERDATA) as u32);
+        SetBkColor(dc, CANVAS);
+        SetDCBrushColor(dc, CANVAS);
+        return GetStockObject(DC_BRUSH) as isize;
     }
     // Owner drawing can occur synchronously during layout and EnableWindow.
     if msg == WM_DRAWITEM && lp != 0 {
@@ -1972,12 +1995,6 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 return 0;
             }
             WM_ERASEBKGND => return 1,
-            WM_CTLCOLORSTATIC => {
-                let dc = wp as HDC;
-                SetTextColor(dc, app.status_color);
-                SetBkColor(dc, CANVAS);
-                return app.canvas as isize;
-            }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);

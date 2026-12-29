@@ -3,7 +3,6 @@
 use super::exec::Exec;
 use super::*;
 use crate::{config::Platform, editor::unique_id, remote::parent};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use ssh2::RenameFlags;
 use std::{
     collections::BTreeMap,
@@ -142,28 +141,21 @@ pub(super) fn clean_remote(
     let result = (|| {
         if stage.rsplit('/').next().is_some_and(is_stage_name) {
             let cleanup = (|| {
-                let command = match remote.platform {
-                    Platform::Linux => format!("rm -rf -- {}", quoted(remote.platform, stage)?),
-                    Platform::Windows => {
-                        let path = stage.strip_prefix('/').unwrap_or(stage).replace('\'', "''");
-                        let script = format!(
-                            "$ErrorActionPreference='Stop'; Remove-Item -LiteralPath '{path}' -Recurse -Force"
-                        );
-                        let encoded = STANDARD.encode(
-                            script
-                                .encode_utf16()
-                                .flat_map(u16::to_le_bytes)
-                                .collect::<Vec<_>>(),
-                        );
-                        format!(
-                            "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"
-                        )
-                    }
+                let (program, command) = match remote.platform {
+                    Platform::Linux => (
+                        "rm",
+                        format!("rm -rf -- {}", quoted(remote.platform, stage)?),
+                    ),
+                    Platform::Windows => (
+                        "Remove-Item",
+                        exec::windows_remove_command(stage, None)
+                            .ok_or_else(|| failure("路径需要 SFTP 清理。"))?,
+                    ),
                 };
                 let mut channel = Exec::open_cleanup(remote, stop, &command)?;
                 let mut output = [0; 512];
                 while channel.read(&mut output)? != 0 {}
-                channel.close("rm")
+                channel.close(program)
             })();
             if cleanup.is_ok() {
                 return Ok(());
@@ -211,7 +203,7 @@ pub(super) fn leftover(
     failure(format!("{cause}\n{why}。远端暂存可能保留：\n{stage}"))
 }
 
-fn quoted(platform: Platform, path: &str) -> Result<String> {
+pub(super) fn quoted(platform: Platform, path: &str) -> Result<String> {
     match platform {
         Platform::Linux => Ok(format!("'{}'", path.replace('\'', "'\\''"))),
         Platform::Windows => {
