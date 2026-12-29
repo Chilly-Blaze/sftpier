@@ -2,6 +2,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod dock;
+mod history;
 mod input;
 mod paint;
 mod shell;
@@ -10,6 +11,7 @@ pub(crate) use dock::Dock;
 pub(crate) use paint::draw_button;
 
 use crate::{config::Profile, win::*};
+use history::{HOT_ROWS, History, Viewport};
 use paint::Fonts;
 use shell::{Input, Output, Shell, Size};
 use std::{
@@ -30,9 +32,9 @@ pub const VIEW: u16 = 136;
 pub const RIGHT: u16 = 137;
 pub const BOTTOM: u16 = 138;
 pub const HIDE: u16 = 139;
+const COPY_ALL: u16 = 140;
 
 type Position = (u16, u16);
-const HISTORY: usize = 500;
 const RESTART_DELAY: Duration = Duration::from_millis(500);
 const MK_CONTROL: WPARAM = 0x0008;
 
@@ -47,9 +49,18 @@ enum State {
 // before drawing the prompt. Generate it from the parsed screen, even if the
 // request is split across SSH packets.
 #[derive(Default)]
-struct Replies(Vec<u8>);
+struct Replies {
+    bytes: Vec<u8>,
+    history: History,
+}
 
 impl vt100::Callbacks for Replies {
+    fn on_scroll(&mut self, row: vt100::capture::RowContents<'_>, alternate: bool) {
+        if !alternate {
+            self.history.push(row);
+        }
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -66,14 +77,14 @@ impl vt100::Callbacks for Replies {
             ('n', [[6]]) => {
                 let (row, col) = screen.cursor_position();
                 let _ = write!(
-                    self.0,
+                    self.bytes,
                     "\x1b[{};{}R",
                     row + 1,
                     (col + 1).min(screen.size().1.get())
                 );
             }
-            ('n', [[5]]) => self.0.extend_from_slice(b"\x1b[0n"),
-            ('c', [] | [[0]]) => self.0.extend_from_slice(b"\x1b[?1;2c"),
+            ('n', [[5]]) => self.bytes.extend_from_slice(b"\x1b[0n"),
+            ('c', [] | [[0]]) => self.bytes.extend_from_slice(b"\x1b[?1;2c"),
             _ => {}
         }
     }
@@ -82,28 +93,21 @@ impl vt100::Callbacks for Replies {
 // vt100 normally truncates each row when a pane gets narrower. Rewrap shell
 // output from logical lines (including scrollback) instead. Programs drawing
 // a fixed grid or using the alternate screen redraw on SSH window-change.
-fn resize_screen(screen: &mut vt100::Screen, size: Size) {
-    use vt100::capture::BasicFormattedCaptureRange;
-
+fn resize_screen(parser: &mut vt100::Parser<Replies>, size: Size) {
+    let (screen, callbacks) = parser.screen_and_callbacks_mut();
     let (rows, cols) = screen.size();
-    if size.cols == cols || screen.alternate_screen() {
-        screen.set_size(size.rows, size.cols);
+    if screen.alternate_screen() || (size.cols == cols && size.rows <= rows) {
+        parser.set_size(size.rows, size.cols);
         return;
     }
 
     let scrollback = screen.scrollback();
     screen.set_scrollback(0);
     let (row, col) = screen.cursor_position();
-    let mut contents = String::new();
-    screen
-        .write_contents_formatted_basic(
-            &mut contents,
-            BasicFormattedCaptureRange::Full(&mut Default::default()),
-        )
-        .unwrap();
+    let contents = history::capture(screen);
     let blank_lines = "\n".repeat(usize::from(rows.get() - row - 1));
     let Some(lines) = contents.strip_suffix(&blank_lines) else {
-        screen.set_size(size.rows, size.cols);
+        parser.set_size(size.rows, size.cols);
         return;
     };
 
@@ -124,9 +128,15 @@ fn resize_screen(screen: &mut vt100::Screen, size: Size) {
         0,
         Replies::default(),
     );
+    let prefix = callbacks
+        .history
+        .take_tail(usize::from(size.rows.get()) + HOT_ROWS);
     std::mem::swap(screen, redraw.screen_mut());
-    redraw.set_size(size.rows, size.cols);
-    redraw.process(b"\x1b[0m\x1b[H\x1b[2J\x1b[3J");
+    std::mem::swap(callbacks, redraw.callbacks_mut());
+    redraw.screen_mut().set_size(size.rows, size.cols);
+    redraw.screen_mut().clear_scrollback();
+    redraw.process(b"\x1b[0m\x1b[H\x1b[2J");
+    redraw.process(prefix.as_bytes());
     redraw.process(lines.replace('\n', "\r\n").as_bytes());
     redraw.process(attrs.as_bytes());
     if col > end {
@@ -138,6 +148,7 @@ fn resize_screen(screen: &mut vt100::Screen, size: Size) {
         redraw.process(format!("\x1b[{};{}H", offset / width + 1, offset % width + 1).as_bytes());
     }
     std::mem::swap(screen, redraw.screen_mut());
+    std::mem::swap(callbacks, redraw.callbacks_mut());
     screen.set_scrollback(scrollback);
 }
 
@@ -147,6 +158,8 @@ struct View {
     state: State,
     shell: Option<Shell>,
     parser: vt100::Parser<Replies>,
+    viewport: Viewport,
+    pending_copy: Option<input::PendingCopy>,
     fonts: Fonts,
     high_surrogate: Option<u16>,
     selection: Option<(Position, Position)>,
@@ -157,6 +170,7 @@ struct View {
 impl View {
     unsafe fn new(hwnd: HWND, profile: &Profile, base: &Path) -> Self {
         for (id, caption) in [
+            (COPY_ALL, "复制全部输出"),
             (RIGHT, "停靠在右侧"),
             (BOTTOM, "停靠在下方"),
             (HIDE, "隐藏终端"),
@@ -171,9 +185,11 @@ impl View {
             parser: vt100::Parser::new_with_callbacks(
                 vt100::Parser::DEFAULT_ROWS,
                 vt100::Parser::DEFAULT_COLS,
-                HISTORY,
+                HOT_ROWS,
                 Replies::default(),
             ),
+            viewport: Viewport::default(),
+            pending_copy: None,
             fonts: Fonts::new(hwnd, 15),
             high_surrogate: None,
             selection: None,
@@ -189,7 +205,7 @@ impl View {
             return;
         }
         let s = |n| scale(hwnd, n);
-        for (id, x) in [(RIGHT, 99), (BOTTOM, 67), (HIDE, 35)] {
+        for (id, x) in [(COPY_ALL, 131), (RIGHT, 99), (BOTTOM, 67), (HIDE, 35)] {
             SetWindowPos(
                 GetDlgItem(hwnd, id.into()),
                 null_mut(),
@@ -205,7 +221,7 @@ impl View {
             self.start(hwnd);
         } else if self.parser.screen().size() != (size.rows, size.cols) {
             self.selection = None;
-            resize_screen(self.parser.screen_mut(), size);
+            self.viewport.resize(&mut self.parser, size);
             if let Some(shell) = &self.shell {
                 let _ = shell.input.send(Input::Resize(size));
             }
@@ -220,9 +236,11 @@ impl View {
         self.state = State::Starting;
         label(hwnd, "终端 · 正在连接");
         self.selection = None;
+        self.viewport = Viewport::default();
+        self.pending_copy = None;
         self.high_surrogate = None;
         self.parser =
-            vt100::Parser::new_with_callbacks(size.rows, size.cols, HISTORY, Replies::default());
+            vt100::Parser::new_with_callbacks(size.rows, size.cols, HOT_ROWS, Replies::default());
         self.shell = Some(Shell::start(&self.profile, &self.base, size));
         SetTimer(hwnd, 1, 24, None);
         invalidate(hwnd);
@@ -238,6 +256,7 @@ impl View {
     }
 
     unsafe fn poll(&mut self, hwnd: HWND) {
+        self.finish_copy(hwnd);
         if let State::Restart(at) = self.state
             && Instant::now() >= at
         {
@@ -245,6 +264,7 @@ impl View {
         }
         let Some(shell) = &self.shell else { return };
         // Drain a bounded batch while hidden too, but only paint once per batch.
+        let started = Instant::now();
         for index in 0..16 {
             match shell.output.try_recv() {
                 Ok(Output::Ready) => {
@@ -252,10 +272,13 @@ impl View {
                     label(hwnd, "终端 · 已连接");
                 }
                 Ok(Output::Bytes(bytes)) => {
-                    self.parser.process(&bytes);
-                    let replies = &mut self.parser.callbacks_mut().0;
+                    self.viewport.process(&mut self.parser, &bytes);
+                    let replies = &mut self.parser.callbacks_mut().bytes;
                     if !replies.is_empty() {
                         let _ = shell.input.send(Input::Bytes(std::mem::take(replies)));
+                    }
+                    if started.elapsed() >= Duration::from_millis(6) {
+                        break;
                     }
                 }
                 Ok(Output::Failed(message)) => {
@@ -338,6 +361,12 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         && let Ok(mut view) = cell.try_borrow_mut()
     {
         match msg {
+            WM_COMMAND if wp as u16 == COPY_ALL => {
+                view.copy_all();
+                drop(view);
+                SetFocus(hwnd);
+                return 0;
+            }
             WM_COMMAND if matches!(wp as u16, RIGHT | BOTTOM | HIDE) => {
                 PostMessageW(GetParent(hwnd), WM_COMMAND, wp, lp);
                 return 0;
@@ -401,6 +430,17 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 ReleaseCapture();
                 return 0;
             }
+            WM_RBUTTONDOWN if (lp >> 16) as i16 as i32 >= scale(hwnd, 37) => {
+                drop(view);
+                SetFocus(hwnd);
+                let mut view = cell.borrow_mut();
+                if view.selected().is_some() {
+                    view.copy(hwnd);
+                } else {
+                    view.paste(hwnd);
+                }
+                return 0;
+            }
             WM_MOUSEWHEEL => {
                 view.wheel(hwnd, wp);
                 return 0;
@@ -437,7 +477,84 @@ mod tests {
 
     fn parser(rows: u16, cols: u16) -> vt100::Parser<Replies> {
         let s = size(rows, cols);
-        vt100::Parser::new_with_callbacks(s.rows, s.cols, HISTORY, Replies::default())
+        vt100::Parser::new_with_callbacks(s.rows, s.cols, HOT_ROWS, Replies::default())
+    }
+
+    fn copied(terminal: &vt100::Parser<Replies>) -> String {
+        let data: Vec<_> = history::Snapshot::new(terminal).unicode().collect();
+        assert_eq!(data.last(), Some(&0));
+        String::from_utf16(&data[..data.len() - 1]).unwrap()
+    }
+
+    #[test]
+    fn full_history_evicts_oldest_and_preserves_view_during_output() {
+        let mut terminal = parser(4, 32);
+        let mut view = Viewport::default();
+        for i in 0..100_010 {
+            terminal.process(format!("\x1b[32m行 {i}\x1b[0m\r\n").as_bytes());
+        }
+        view.scroll(&mut terminal, 63);
+        assert_eq!(terminal.screen().scrollback(), 63);
+        let page = terminal.screen().contents();
+        view.process(&mut terminal, b"next\r\nnext\r\nnext\r\n");
+        assert_eq!(view.screen(&terminal).contents(), page);
+        view.scroll(&mut terminal, 100_000);
+        let top = view.screen(&terminal);
+        assert_eq!(top.contents(), "行 10\n行 11\n行 12\n行 13");
+        assert_eq!(top.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(2));
+        let all = copied(&terminal);
+        assert_eq!(all.lines().count(), 100_003);
+        assert!(all.starts_with("行 10\r\n行 11\r\n"));
+        assert!(all.ends_with("行 100009\r\nnext\r\nnext\r\nnext"));
+        assert!(!all.contains('\x1b'));
+        view.resize(&mut terminal, size(8, 17));
+        assert_eq!(copied(&terminal), all);
+        view.scroll(&mut terminal, -100_000);
+        assert_eq!(view.screen(&terminal).scrollback(), 0);
+        assert!(view.screen(&terminal).contents().ends_with("next"));
+        view.scroll(&mut terminal, 500);
+        let first = view
+            .screen(&terminal)
+            .contents()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        view.resize(&mut terminal, size(8, 6));
+        assert!(view.screen(&terminal).contents().starts_with(&first));
+    }
+
+    #[test]
+    fn archived_wraps_survive_zoom_copy_and_clear() {
+        let mut terminal = parser(4, 16);
+        let mut view = Viewport::default();
+        let line = "中文 abcdefghijklmnopqrstuvwxyz";
+        let text = format!("\x1b[31m{line}\x1b[0m\r\n\r\n").repeat(300);
+        view.process(&mut terminal, text.as_bytes());
+        view.process(&mut terminal, b"$ ");
+        let snapshot = history::Snapshot::new(&terminal);
+        for width in [9, 35, 16] {
+            view.resize(&mut terminal, size(4, width));
+            assert_eq!(
+                copied(&terminal),
+                format!("{}$ ", format!("{line}\r\n\r\n").repeat(300))
+            );
+        }
+        view.scroll(&mut terminal, 2000);
+        let top = view.screen(&terminal).contents();
+        assert!(top.starts_with(line));
+        view.scroll(&mut terminal, -1);
+        assert!(
+            view.screen(&terminal)
+                .contents()
+                .starts_with("lmnopqrstuvwxyz")
+        );
+        view.scroll(&mut terminal, 1);
+        assert_eq!(view.screen(&terminal).contents(), top);
+        view.process(&mut terminal, b"\x1b[2J\x1b[H\x1b[3");
+        view.process(&mut terminal, b"Jnew");
+        assert_eq!(copied(&terminal), "new");
+        assert!(snapshot.unicode().count() > 8000);
     }
 
     #[test]
@@ -445,10 +562,10 @@ mod tests {
         let mut terminal = parser(6, 32);
         terminal.process("\x1b[?2004h\x1b[?1h\x1b[1;34m项目  README.txt\x1b[0m\r\n$ echo 123456789\r\n123456789\r\n$ ".as_bytes());
         let original = terminal.screen().contents();
-        resize_screen(terminal.screen_mut(), size(3, 9));
+        resize_screen(&mut terminal, size(3, 9));
         assert!(terminal.screen().scrollback_len() > 0);
         assert_eq!(terminal.screen().cursor_position(), (2, 2));
-        resize_screen(terminal.screen_mut(), size(6, 32));
+        resize_screen(&mut terminal, size(6, 32));
         let screen = terminal.screen();
         assert_eq!(screen.contents(), original);
         assert_eq!(screen.cursor_position(), (3, 2));
@@ -462,7 +579,7 @@ mod tests {
     fn resizing_preserves_an_edited_line_and_split_server_sequences() {
         let mut terminal = parser(4, 20);
         terminal.process(b"$ abcdefghij\x1b[5D\x1b[3");
-        resize_screen(terminal.screen_mut(), size(4, 8));
+        resize_screen(&mut terminal, size(4, 8));
         terminal.process(b"1mX\x1b[6");
         terminal.process(b"n");
         assert_eq!(terminal.screen().contents(), "$ abcdeXghij");
@@ -470,9 +587,9 @@ mod tests {
             terminal.screen().cell(0, 7).unwrap().fgcolor(),
             vt100::Color::Idx(1)
         );
-        assert_eq!(terminal.callbacks().0, b"\x1b[1;8R");
+        assert_eq!(terminal.callbacks().bytes, b"\x1b[1;8R");
         terminal.process(b"\x1b[2;5H\r\n\xe6");
-        resize_screen(terminal.screen_mut(), size(4, 20));
+        resize_screen(&mut terminal, size(4, 20));
         terminal.process(b"\x96\x87");
         assert_eq!(terminal.screen().contents(), "$ abcdeXghij\n文");
     }

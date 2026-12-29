@@ -1,4 +1,4 @@
-use super::{BOTTOM, OPEN, RIGHT, View, shell::Size};
+use super::{BOTTOM, COPY_ALL, OPEN, RIGHT, View, shell::Size};
 use crate::win::*;
 use std::{num::NonZeroU16, ptr::null_mut};
 use vt100::{Cell, Color};
@@ -214,7 +214,14 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
     let pen = CreatePen(PS_SOLID, s(1), ink);
     let old = SelectObject(dc, pen);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    if id == RIGHT || id == BOTTOM {
+    if id == COPY_ALL {
+        MoveToEx(dc, x - s(4), y + s(4), null_mut());
+        LineTo(dc, x - s(7), y + s(4));
+        LineTo(dc, x - s(7), y - s(7));
+        LineTo(dc, x + s(3), y - s(7));
+        LineTo(dc, x + s(3), y - s(4));
+        RoundRect(dc, x - s(4), y - s(4), x + s(7), y + s(8), s(3), s(3));
+    } else if id == RIGHT || id == BOTTOM {
         let edge = RECT {
             left: x - s(8),
             right: x + s(8),
@@ -279,19 +286,21 @@ impl View {
             BORDER,
         );
         prompt(dc, hwnd, s(13), s(18));
-        paint_text(
-            dc,
-            &mut RECT {
-                left: s(37),
-                right: rect.right - s(103),
-                bottom: s(37),
-                ..rect
-            },
-            "终端",
-            fonts.title,
-            INK,
-            DT_SINGLELINE | DT_VCENTER,
-        );
+        if rect.right >= s(212) {
+            paint_text(
+                dc,
+                &mut RECT {
+                    left: s(37),
+                    right: rect.right - s(135),
+                    bottom: s(37),
+                    ..rect
+                },
+                "终端",
+                fonts.title,
+                INK,
+                DT_SINGLELINE | DT_VCENTER,
+            );
+        }
         let mut body = RECT {
             left: fonts.left,
             top: fonts.top,
@@ -302,25 +311,31 @@ impl View {
             paint_text(dc, &mut body, status, fonts.title, color, DT_WORDBREAK);
             return;
         }
-        let screen = self.parser.screen();
+        let screen = self.viewport.screen(&self.parser);
         let (rows, cols) = screen.size();
         let selection = self.selected();
         let pixel = s(1);
         let underline = s(2);
         let saved = SaveDC(dc);
         IntersectClipRect(dc, body.left, body.top, rect.right - 1, rect.bottom - 1);
-        let mut glyphs = [0u16; 24];
+        let mut glyphs = [0u16; 256];
+        let advances = [fonts.width; 256];
         for row in 0..rows.get() {
             let y = body.top + i32::from(row) * fonts.height;
-            for col in 0..cols.get() {
+            let is_selected = |col| {
+                selection.is_some_and(|(start, end)| start <= (row, col) && (row, col) <= end)
+            };
+            let mut next = 0;
+            while next < cols.get() {
+                let col = next;
+                next += 1;
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
                 };
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let selected =
-                    selection.is_some_and(|(start, end)| start <= (row, col) && (row, col) <= end);
+                let selected = is_selected(col);
                 if !selected
                     && !cell.has_contents()
                     && cell.bgcolor() == Color::Default
@@ -335,22 +350,35 @@ impl View {
                     colors(cell)
                 };
                 let x = body.left + i32::from(col) * fonts.width;
-                let width = if cell.is_wide() {
-                    2 * fonts.width
-                } else {
-                    fonts.width
-                };
+                let mut len = 0;
+                for (slot, unit) in glyphs.iter_mut().zip(cell.contents().encode_utf16()) {
+                    *slot = unit;
+                    len += 1;
+                }
+                // Batch ordinary log text into a single GDI call per style.
+                // Wide and combining glyphs retain their own clipping cell.
+                if cell.contents().len() == 1 {
+                    while len < glyphs.len()
+                        && let Some(other) = screen.cell(row, next)
+                        && other.contents().len() == 1
+                        && is_selected(next) == selected
+                        && other.bold() == cell.bold()
+                        && other.italic() == cell.italic()
+                        && other.underline() == cell.underline()
+                        && (selected || colors(other) == (fg, bg))
+                    {
+                        glyphs[len] = u16::from(other.contents().as_bytes()[0]);
+                        len += 1;
+                        next += 1;
+                    }
+                }
+                let width = i32::from(next - col + u16::from(cell.is_wide())) * fonts.width;
                 let cell_rect = RECT {
                     left: x,
                     top: y,
                     right: x + width,
                     bottom: y + fonts.height,
                 };
-                let mut len = 0;
-                for (slot, unit) in glyphs.iter_mut().zip(cell.contents().encode_utf16()) {
-                    *slot = unit;
-                    len += 1;
-                }
                 SetTextColor(dc, fg);
                 SetBkColor(dc, bg);
                 SelectObject(
@@ -364,8 +392,12 @@ impl View {
                     ETO_OPAQUE | ETO_CLIPPED,
                     &cell_rect,
                     glyphs.as_ptr(),
-                    len,
-                    std::ptr::null(),
+                    len as u32,
+                    if next - col > 1 {
+                        advances.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
                 );
                 if cell.underline() {
                     fill(
@@ -380,7 +412,7 @@ impl View {
                 }
             }
         }
-        if !screen.hide_cursor() && screen.scrollback() == 0 {
+        if !screen.hide_cursor() && self.parser.screen().scrollback() == 0 {
             let (row, col) = screen.cursor_position();
             let x = body.left + i32::from(col.min(cols.get() - 1)) * fonts.width;
             let y = body.top + i32::from(row) * fonts.height;
