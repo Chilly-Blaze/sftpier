@@ -6,6 +6,7 @@ mod drop_target;
 mod editor;
 mod monitor;
 mod remote;
+mod terminal;
 mod transfer;
 mod ui;
 mod win;

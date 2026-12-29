@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 ## 第一次连接
 
-在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **390 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 用户名和密码登录。
+在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **443 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 用户名和密码登录。
 
 1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
 2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名和密码。
@@ -53,6 +53,14 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 | 新建或整理 | 右键空白处可 **新建文件**。右键文件可 **重命名** 或 **原地复制**，副本名会加上 `_copy`。 |
 
 > **删除文件夹会同时删除其中的所有内容。** 确认前请核对当前连接、路径和选中的项目。
+
+### 远程终端
+
+连接成功后，点右上角的 **终端**。窗口默认向右扩展约一半，点终端标题栏的图标可以切到下方或切回右侧。拖动分隔条调整大小。窗口最大化或屏幕空间不足时，两块区域会适应可用空间。
+
+在终端里按住 <kbd>Ctrl</kbd> 滚动鼠标滚轮，或按 <kbd>Ctrl</kbd> 加 <kbd>+</kbd> 或 <kbd>−</kbd> 调整字号。点 **−** 隐藏终端，再次打开可以继续原来的会话。每个窗口只保留一个终端，远程 Shell 异常退出时会自动重启。文件管理连接断开或点 **返回连接** 时，会话结束。
+
+终端使用当前档案独立连接同一台服务器，需要服务器允许分配伪终端（PTY）并启动交互式 Shell。
 
 <a name="transfer"></a>
 
@@ -185,6 +193,6 @@ pwsh -NoProfile -File scripts/capture.ps1 -Stage check
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT
 ```
 
-启动测试服务时加 `--monitor` 可生成主机监控样例。加 `--tar ok` 或 `--tar fail` 可分别模拟打包成功或中途失败，运行测试前请把 `$env:SFTPIER_FIXTURE_TAR` 设为对应的 `ok` 或 `fail`，默认值为 `off`。
+启动测试服务时加 `--monitor` 可生成主机监控样例。加 `--terminal` 可模拟交互式终端，截图时把 `-View remote` 换成 `-View terminal-right` 或 `-View terminal-bottom`。加 `--tar ok` 或 `--tar fail` 可分别模拟打包成功或中途失败，运行测试前请把 `$env:SFTPIER_FIXTURE_TAR` 设为对应的 `ok` 或 `fail`，默认值为 `off`。
 
 </details>

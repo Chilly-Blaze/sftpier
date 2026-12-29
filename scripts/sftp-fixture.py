@@ -22,6 +22,65 @@ class Login(paramiko.ServerInterface):
         self.options = options
         self.samples = 0
 
+    def check_channel_pty_request(self, channel, term, width, height, pixelwidth, pixelheight, modes):
+        if not self.options.terminal or term != b"xterm-256color":
+            return False
+        self.size = (height, width)
+        return True
+
+    def check_channel_window_change_request(self, channel, width, height, pixelwidth, pixelheight):
+        self.size = (height, width)
+        return True
+
+    def check_channel_shell_request(self, channel):
+        if not self.options.terminal or not hasattr(self, "size"):
+            return False
+        threading.Thread(target=self.terminal, args=(channel,), daemon=True).start()
+        return True
+
+    def terminal(self, channel):
+        # Scripted responses only. No input is executed on the test machine.
+        prompt = b"\x1b[1;32mfixture\x1b[0m:\x1b[34m~\x1b[0m$ "
+        marker = b""
+        line = bytearray()
+        try:
+            channel.sendall(b"\x1b[1mSftPier\x1b[0m  \x1b[36mSSH\x1b[0m\r\n" + prompt)
+            while data := channel.recv(8192):
+                for ch in data:
+                    if ch in (8, 127):
+                        if line:
+                            line.pop()
+                            channel.sendall(b"\b \b")
+                    elif ch == 3:
+                        line.clear()
+                        channel.sendall(b"^C\r\n" + prompt)
+                    elif ch == 13:
+                        cmd = bytes(line)
+                        line.clear()
+                        if cmd == b"exit":
+                            channel.send_exit_status(1)
+                            return
+                        if cmd.startswith(b"mark "):
+                            marker = cmd[5:]
+                        responses = {
+                            b"mark": marker or b"unset",
+                            b"stty size": ("%d %d" % self.size).encode(),
+                            b"pwd": b"/home/fixture",
+                            b"ls": "\033[1;34m项目  备份\033[0m  README.txt".encode(),
+                            b"colors": (b"\x1b[31mred \x1b[32mgreen \x1b[38;5;130mgold "
+                                        b"\x1b[38;2;92;65;165mviolet\x1b[0m "
+                                        b"\x1b[4mline\x1b[0m \x1b[7minverse\x1b[0m"),
+                        }
+                        output = responses.get(cmd, b"")
+                        channel.sendall(b"\r\n" + (output + b"\r\n" if output else b"") + prompt)
+                    else:
+                        line.append(ch)
+                        channel.sendall(bytes([ch]))
+        except (OSError, EOFError):
+            pass
+        finally:
+            channel.close()
+
     def archive(self, channel, command):
         # Parse only the client's two fixed forms. Never run a shell in the fixture.
         files = Files(self, self.root)
@@ -230,6 +289,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base", type=Path)
     parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
+    parser.add_argument("--terminal", action="store_true", help="serve a synthetic interactive PTY")
     parser.add_argument("--tar", choices=["ok", "fail"], help="simulate tar streaming or partial failure")
     parser.add_argument("--tar-pause", type=float, default=0, help="pause before unpacking")
     parser.add_argument("--tar-rate", type=int, default=0, help="cap unpacking input in bytes per second")

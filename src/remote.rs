@@ -93,6 +93,7 @@ pub struct Remote {
     pub(crate) profile: Profile,
     base: PathBuf,
     interrupted: std::cell::Cell<bool>,
+    connection_events: Option<Sender<Event>>,
 }
 
 impl Remote {
@@ -113,6 +114,7 @@ impl Remote {
             profile: profile.clone(),
             base: base.to_owned(),
             interrupted: std::cell::Cell::new(false),
+            connection_events: None,
         })
     }
 
@@ -123,17 +125,7 @@ impl Remote {
     }
 
     pub(crate) fn ensure_connected_if(&mut self, check: impl FnOnce() -> Result<()>) -> Result<()> {
-        let reconnect = if self.interrupted() {
-            true
-        } else {
-            match self.sftp.stat(Path::new(".")) {
-                Ok(_) => false,
-                Err(e) if matches!(e.code(), ErrorCode::SFTP(code) if code != 6 && code != 7) => {
-                    false
-                }
-                Err(_) => true,
-            }
-        };
+        let reconnect = !self.reachable();
         check()?;
         if reconnect {
             self.reconnect()?;
@@ -141,10 +133,23 @@ impl Remote {
         Ok(())
     }
 
+    fn reachable(&self) -> bool {
+        !self.interrupted()
+            && match self.sftp.stat(Path::new(".")) {
+                Ok(_) => true,
+                Err(e) => matches!(e.code(), ErrorCode::SFTP(code) if code != 6 && code != 7),
+            }
+    }
+
     fn reconnect(&mut self) -> Result<()> {
-        let platform = self.platform;
-        *self = Self::open(&self.profile, &self.base, false)?;
-        self.platform = platform;
+        self.interrupt();
+        let mut next = Self::open(&self.profile, &self.base, false)?;
+        next.platform = self.platform;
+        next.connection_events = self.connection_events.take();
+        *self = next;
+        if let Some(events) = &self.connection_events {
+            let _ = events.send(Event::Connection(true));
+        }
         Ok(())
     }
 
@@ -155,7 +160,12 @@ impl Remote {
     pub(crate) fn interrupt(&self) {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{SD_BOTH, shutdown};
-        self.interrupted.set(true);
+        if self.interrupted.replace(true) {
+            return;
+        }
+        if let Some(events) = &self.connection_events {
+            let _ = events.send(Event::Connection(false));
+        }
         unsafe { shutdown(self.session.as_raw_socket() as usize, SD_BOTH) };
     }
 
@@ -432,6 +442,16 @@ pub(crate) fn authenticated_session(
     remember_host: bool,
 ) -> Result<Session> {
     let stream = dial(profile)?;
+    authenticate(stream, profile, base, timeout_ms, remember_host)
+}
+
+pub(crate) fn authenticate(
+    stream: TcpStream,
+    profile: &Profile,
+    base: &Path,
+    timeout_ms: u32,
+    remember_host: bool,
+) -> Result<Session> {
     let mut session = Session::new()?;
     session.set_tcp_stream(stream);
     session.set_timeout(timeout_ms);
@@ -448,7 +468,7 @@ pub(crate) fn authenticated_session(
     Ok(session)
 }
 
-fn dial(profile: &Profile) -> Result<TcpStream> {
+pub(crate) fn dial(profile: &Profile) -> Result<TcpStream> {
     let (tx, rx) = mpsc::sync_channel(1);
     let host = profile
         .host
@@ -564,6 +584,7 @@ pub enum Command {
 
 pub enum Event {
     Ready(Directory, crate::monitor::Monitor),
+    Connection(bool),
     Browsed(Directory),
     Changed {
         directory: Directory,
@@ -589,12 +610,14 @@ pub enum Event {
 }
 
 pub struct Worker {
+    pub profile: Profile,
     pub commands: Sender<Command>,
     pub events: Receiver<Event>,
 }
 
 impl Worker {
     pub fn connect(profile: Profile, base: PathBuf) -> Self {
+        let worker_profile = profile.clone();
         let (commands, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         thread::spawn(move || {
@@ -618,6 +641,7 @@ impl Worker {
                     return;
                 }
             };
+            remote.connection_events = Some(outbox.clone());
             let monitor = crate::monitor::Monitor::start(
                 profile,
                 base.clone(),
@@ -632,7 +656,11 @@ impl Worker {
             let mut heartbeat = Instant::now();
             loop {
                 if heartbeat.elapsed() >= HEARTBEAT {
-                    let _ = remote.session.keepalive_send();
+                    if !remote.interrupted()
+                        && (remote.session.keepalive_send().is_err() || !remote.reachable())
+                    {
+                        remote.interrupt();
+                    }
                     heartbeat = Instant::now();
                 }
                 if let Some(edit) = &mut editing
@@ -759,7 +787,11 @@ impl Worker {
                 }
             }
         });
-        Self { commands, events }
+        Self {
+            profile: worker_profile,
+            commands,
+            events,
+        }
     }
 }
 

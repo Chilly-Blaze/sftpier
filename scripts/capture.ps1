@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -28,7 +28,7 @@ public static class Capture {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
-    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int n);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out Rect r, int size);
@@ -92,7 +92,7 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @('--verify-ui')
-if ($View -in 'remote','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-')) {
+if ($View -in 'remote','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
     if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
@@ -100,7 +100,8 @@ if ($View -in 'remote','remote-new','filter','transfers','edit','conflict' -or $
 $process = Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
 try {
     $main = Get-WindowHandle $process.Id 'SftPier.Main'
-    [void][Capture]::ShowWindowAsync($main, 5)
+    # Apply the startup bounds synchronously before sizing the file pane.
+    [void][Capture]::ShowWindow($main, 5)
     [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $Width, $Height, 0x40)
     [void][Capture]::SetForegroundWindow($main)
     $handle = $main
@@ -120,6 +121,30 @@ try {
         }
     }
     Start-Sleep -Milliseconds 780
+    if ($View.StartsWith('terminal-')) {
+        $open = [Capture]::GetDlgItem($main, 135)
+        for ($attempt=0; $attempt -lt 80 -and ![Capture]::IsWindowVisible($open); $attempt++) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (![Capture]::IsWindowVisible($open)) { throw 'Missing terminal button' }
+        [void][Capture]::SendMessage($open, 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+        $terminal = [Capture]::GetDlgItem($main, 136)
+        if (!$terminal -or ![Capture]::IsWindowVisible($terminal)) { throw 'Missing terminal' }
+        if ($View -eq 'terminal-bottom') {
+            [void][Capture]::SendMessage([Capture]::GetDlgItem($terminal, 138), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+        }
+        for ($attempt=0; $attempt -lt 100; $attempt++) {
+            $tree = [Capture]::Tree($main)
+            if ($tree.Contains('终端 · 已连接')) { break }
+            if ($tree.Contains('终端 · 连接失败')) { throw 'Terminal request failed. Start the fixture with --terminal.' }
+            Start-Sleep -Milliseconds 100
+        }
+        if (!$tree.Contains('终端 · 已连接')) { throw 'Timed out waiting for SSH shell' }
+        foreach ($ch in "pwd`rls`rcolors`rstty size`r".ToCharArray()) {
+            [void][Capture]::PostMessage($terminal, 0x102, [UIntPtr][int]$ch, [IntPtr]::Zero)
+        }
+        Start-Sleep -Milliseconds 550
+    }
     if ($View -eq 'filter') {
         $list = [Capture]::GetDlgItem($main, 100)
         $initial = [Capture]::SendMessage($list, 0x1004, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt32()

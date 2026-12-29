@@ -5,6 +5,7 @@ use crate::{
     dialog,
     monitor::{Monitor, Usage},
     remote::{self, Command, Directory, Event, Mutation, Worker},
+    terminal,
     win::*,
 };
 use crate::{
@@ -19,7 +20,7 @@ use windows_sys::Win32::{
     UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-const LIST: u16 = 100;
+pub(crate) const LIST: u16 = 100;
 const STATUS: u16 = 101;
 const TIMER: usize = 1;
 const SEARCH: u16 = 102;
@@ -78,6 +79,7 @@ struct App {
     filtered: Vec<usize>,
     path: HWND,
     remote_buttons: Vec<(HWND, i32)>,
+    terminal: terminal::Dock,
     directory: Option<Directory>,
     monitor: Option<Monitor>,
     metrics: HWND,
@@ -192,6 +194,7 @@ impl App {
             filtered: Vec::new(),
             path,
             remote_buttons,
+            terminal: terminal::Dock::new(hwnd),
             directory: None,
             monitor: None,
             metrics,
@@ -236,6 +239,7 @@ impl App {
         set_font(self.close_filter, normal);
         set_font(self.path, normal);
         set_font(self.metrics, normal);
+        set_font(GetDlgItem(hwnd, terminal::OPEN.into()), normal);
         for &(hwnd, _) in self.buttons.iter().chain(&self.remote_buttons) {
             set_font(hwnd, normal);
         }
@@ -246,8 +250,7 @@ impl App {
     }
 
     unsafe fn layout(&self, hwnd: HWND) {
-        let mut rect = RECT::default();
-        GetClientRect(hwnd, &mut rect);
+        let rect = self.terminal.layout(hwnd, self.filtering);
         let s = |n| scale(hwnd, n);
         let w = (rect.right - s(56)).max(1);
         let t = (self.entered.elapsed().as_secs_f32() / 0.16).min(1.0);
@@ -286,9 +289,10 @@ impl App {
         let list_height = (rect.bottom - s(top + footer) - dy).max(1);
         move_control(self.list, s(28), s(top) + dy, w, list_height);
         let widths = if remote {
-            let time = s(176);
-            let size = s(96);
-            let kind = s(83);
+            let narrow = w < s(548);
+            let time = s(if narrow { 155 } else { 176 });
+            let size = s(if narrow { 82 } else { 96 });
+            let kind = s(if narrow { 65 } else { 83 });
             vec![w - time - size - kind - s(19), size, kind, time]
         } else {
             vec![w * 36 / 100, w * 39 / 100, w * 25 / 100 - s(19)]
@@ -446,6 +450,7 @@ impl App {
         }
         ShowWindow(self.path, remote_visibility);
         ShowWindow(self.metrics, remote_visibility);
+        self.terminal.set_connected(hwnd, remote_view);
         if !remote_view {
             self.hide_filter();
             self.monitor = None;
@@ -574,6 +579,8 @@ impl App {
         };
         if self.stop.is_some() {
             self.update_progress();
+        } else if !self.terminal.is_connected() {
+            self.status("SSH 连接中断，刷新后重连。", FAILURE);
         } else if self.filtering {
             label(
                 self.status,
@@ -632,6 +639,12 @@ impl App {
             return;
         }
         match &event {
+            Event::Connection(connected) => {
+                self.terminal.set_connected(hwnd, *connected);
+                self.layout(hwnd);
+                self.directory_status();
+                return;
+            }
             Event::EditConflict(name, overwrite) => {
                 let choice = dialog::conflict(hwnd, name, *overwrite);
                 let _ = worker.commands.send(choice);
@@ -786,7 +799,8 @@ impl App {
                 self.layout(hwnd);
                 self.selection_changed();
             }
-            Event::Progress(_)
+            Event::Connection(_)
+            | Event::Progress(_)
             | Event::EditConflict(..)
             | Event::EditSaved(_)
             | Event::EditFinished(_)
@@ -1317,6 +1331,13 @@ impl App {
         }
         if let Some(dir) = &self.directory {
             match id {
+                terminal::OPEN | terminal::RIGHT | terminal::BOTTOM | terminal::HIDE => {
+                    if let Some(worker) = &self.session {
+                        self.terminal
+                            .command(hwnd, id, &worker.profile, &self.profiles.base);
+                        self.layout(hwnd);
+                    }
+                }
                 FILTER if self.filtering => self.render_directory(),
                 CLOSE_FILTER if self.filtering => {
                     self.hide_filter();
@@ -1755,7 +1776,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return 1;
         }
         if item.CtlType == ODT_BUTTON {
-            draw_button(item, matches!(item.CtlID as u16, ADD | CONNECT));
+            if item.CtlID == u32::from(terminal::OPEN) {
+                terminal::draw_button(item);
+            } else {
+                draw_button(item, matches!(item.CtlID as u16, ADD | CONNECT));
+            }
             return 1;
         }
         if item.CtlID == u32::from(MONITOR) {
@@ -1775,6 +1800,16 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         && let Ok(mut app) = cell.try_borrow_mut()
     {
         match msg {
+            WM_SETCURSOR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CANCELMODE
+            | WM_CAPTURECHANGED
+                if app.terminal.mouse(hwnd, msg, lp) =>
+            {
+                if msg == WM_SETCURSOR {
+                    return 1;
+                }
+                app.layout(hwnd);
+                return 0;
+            }
             WM_ACTIVATE
                 if wp as u16 != WA_INACTIVE as u16 && app.directory.is_none() && !app.busy =>
             {
@@ -1904,7 +1939,9 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 }
             }
             WM_SIZE => {
-                app.layout(hwnd);
+                if wp != SIZE_MINIMIZED as usize {
+                    app.layout(hwnd);
+                }
                 return 0;
             }
             WM_DPICHANGED => {
@@ -1924,8 +1961,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             WM_GETMINMAXINFO => {
                 let limits = &mut *(lp as *mut MINMAXINFO);
-                limits.ptMinTrackSize.x = scale(hwnd, 660);
-                limits.ptMinTrackSize.y = scale(hwnd, 430);
+                limits.ptMinTrackSize = app.terminal.minimum(hwnd);
                 return 0;
             }
             WM_TIMER if wp == TIMER => {
@@ -1947,8 +1983,8 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 let dc = BeginPaint(hwnd, &mut paint);
                 fill(dc, &paint.rcPaint, CANVAS);
                 let s = |n| scale(hwnd, n);
-                let mut client = RECT::default();
-                GetClientRect(hwnd, &mut client);
+                let client = app.terminal.files(hwnd);
+                app.terminal.draw_grip(hwnd, dc);
                 if app.filtering {
                     let pen = CreatePen(PS_SOLID, 1, ROSE);
                     let brush = CreateSolidBrush(PANEL);
@@ -2085,6 +2121,7 @@ pub fn run() -> io::Result<()> {
         };
         InitCommonControlsEx(&controls);
         register("SftPier.Main", Some(window))?;
+        terminal::register_window()?;
         dialog::register_form()?;
         let verify = verify_port()
             .or_else(|| (std::env::args().nth(1).as_deref() == Some("--verify-ui")).then_some(0));
@@ -2121,6 +2158,9 @@ pub fn run() -> io::Result<()> {
                 -1 => return Err(io::Error::last_os_error()),
                 0 => return Ok(()),
                 _ => {
+                    if terminal::dispatch(hwnd, &msg) {
+                        continue;
+                    }
                     if msg.message == WM_KEYDOWN
                         && msg.wParam == b'F' as usize
                         && GetKeyState(VK_CONTROL as i32) < 0

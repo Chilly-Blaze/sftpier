@@ -12,6 +12,7 @@ zeroize = "1"
 ssh2 = "0.9"
 base64 = "0.22"
 sha2 = "0.10"
+vt100 = { version = "0.18.1", default-features = false }
 
 [dependencies.windows-sys]
 version = "0.61"
