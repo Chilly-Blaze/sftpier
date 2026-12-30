@@ -1,7 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    config::{Login, Platform, Profile},
+    config::{Endpoint, Login, Platform, Profile},
     remote,
     win::*,
 };
@@ -19,6 +19,16 @@ use windows_sys::Win32::{
 };
 use zeroize::Zeroizing;
 
+mod jumps;
+
+#[derive(Clone, Copy)]
+enum Field {
+    Text,
+    Password { key: bool },
+    KeyFile,
+}
+type Input<'a> = (&'a str, String, Field);
+
 const ACCEPT: usize = 1;
 const CANCEL: usize = 2;
 const PLATFORM: usize = 3;
@@ -32,6 +42,7 @@ const DETAILS: usize = 9;
 const CLASS: &str = "SftPier.Form";
 
 struct Connection<'a> {
+    jumps: Vec<Endpoint>,
     base: &'a Path,
     pending: Option<mpsc::Receiver<Result<(), String>>>,
     failure: Option<String>,
@@ -42,7 +53,7 @@ struct Connection<'a> {
 type Validate<'a> = dyn Fn(HWND, &[HWND], Option<&Connection<'_>>) -> io::Result<()> + 'a;
 
 struct Form<'a> {
-    fields: Vec<(&'a str, String, bool)>,
+    fields: Vec<Input<'a>>,
     edits: Vec<HWND>,
     validate: &'a Validate<'a>,
     connection: Option<Connection<'a>>,
@@ -59,35 +70,19 @@ pub unsafe fn register_form() -> io::Result<()> {
 pub unsafe fn profile(owner: HWND, base: &Path, previous: Option<&Profile>) -> Option<Profile> {
     let platform = previous.map_or(Platform::Linux, |p| p.platform);
     let (user, path) = platform.defaults();
-    let value = |f: fn(&Profile) -> &str| previous.map(f).unwrap_or_default().to_string();
-    let fields = vec![
-        ("名称", value(|p| &p.name), false),
-        ("主机 / IP", value(|p| &p.host), false),
+    let mut fields = endpoint_fields(previous.map(|p| &p.target), user);
+    fields.insert(
+        0,
+        ("名称", previous.map_or("", |p| &p.name).into(), Field::Text),
+    );
+    fields.insert(
+        4,
         (
-            "端口",
-            previous.map(|p| p.port).unwrap_or(22).to_string(),
-            false,
+            "远程路径",
+            previous.map_or(path, |p| &p.path).into(),
+            Field::Text,
         ),
-        ("用户名", previous.map_or(user, |p| &p.user).into(), false),
-        ("远程路径", previous.map_or(path, |p| &p.path).into(), false),
-        (
-            if previous.is_some_and(|p| p.key_file.is_none()) {
-                "密码（留空保留）"
-            } else {
-                "密码"
-            },
-            String::new(),
-            true,
-        ),
-        (
-            "私钥文件",
-            previous
-                .and_then(|p| p.key_file.as_ref())
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            false,
-        ),
-    ];
+    );
     let result = std::cell::RefCell::new(None);
     form(
         owner,
@@ -98,6 +93,7 @@ pub unsafe fn profile(owner: HWND, base: &Path, previous: Option<&Profile>) -> O
         },
         fields,
         Some(Connection {
+            jumps: previous.map_or_default(|p| p.jumps.clone()),
             base,
             pending: None,
             failure: None,
@@ -114,14 +110,66 @@ pub unsafe fn profile(owner: HWND, base: &Path, previous: Option<&Profile>) -> O
     result.into_inner()
 }
 
-impl Connection<'_> {
-    unsafe fn read(&self, hwnd: HWND, controls: &[HWND]) -> io::Result<Profile> {
-        let port = text(controls[2]).trim().parse().map_err(|_| {
+fn endpoint_fields(previous: Option<&Endpoint>, user: &str) -> Vec<Input<'static>> {
+    let key = previous.and_then(|p| p.key_file.as_ref());
+    vec![
+        (
+            "主机 / IP",
+            previous.map_or("", |p| &p.host).into(),
+            Field::Text,
+        ),
+        (
+            "端口",
+            previous.map_or(22, |p| p.port).to_string(),
+            Field::Text,
+        ),
+        (
+            "用户名",
+            previous.map_or(user, |p| &p.user).into(),
+            Field::Text,
+        ),
+        (
+            if previous.is_some() && key.is_none() {
+                "密码（留空保留）"
+            } else {
+                "密码"
+            },
+            String::new(),
+            Field::Password { key: key.is_some() },
+        ),
+        (
+            "私钥文件",
+            key.map(|p| p.display().to_string()).unwrap_or_default(),
+            Field::KeyFile,
+        ),
+    ]
+}
+
+unsafe fn read_port(edit: HWND) -> io::Result<u16> {
+    text(edit)
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "端口必须介于 1 和 65535 之间。",
             )
-        })?;
+        })
+}
+
+unsafe fn read_login(hwnd: HWND) -> Login {
+    if checked(hwnd, USE_KEY) {
+        Login::Key(text(GetDlgItem(hwnd, KEY_PATH)).trim().into())
+    } else {
+        Login::Password(Zeroizing::new(text(GetDlgItem(hwnd, 105))))
+    }
+}
+
+impl Connection<'_> {
+    unsafe fn read(&self, hwnd: HWND, controls: &[HWND]) -> io::Result<Profile> {
+        let port = read_port(controls[2])?;
         let platform = self.platform;
         let path = text(controls[4]);
         let path = if path.is_empty() {
@@ -137,18 +185,20 @@ impl Connection<'_> {
             port,
             text(controls[3]).trim().into(),
             path,
-            if checked(hwnd, USE_KEY) {
-                Login::Key(text(controls[6]).trim().into())
-            } else {
-                Login::Password(Zeroizing::new(text(controls[5])))
-            },
+            read_login(hwnd),
             self.previous,
         )?;
         p.platform = platform;
+        if checked(hwnd, jumps::ENABLE) {
+            if self.jumps.is_empty() {
+                return Err(io::Error::other("请添加至少一台 SSH 跳板，或取消勾选。"));
+            }
+            p.jumps.clone_from(&self.jumps);
+        }
         Ok(p)
     }
 
-    unsafe fn status(&mut self, hwnd: HWND, message: &str, color: u32) {
+    unsafe fn status(&self, hwnd: HWND, message: &str, color: u32) {
         let status = GetDlgItem(hwnd, STATUS);
         SetWindowLongPtrW(status, GWLP_USERDATA, color as isize);
         label(status, message);
@@ -162,12 +212,23 @@ impl Connection<'_> {
         );
     }
 
+    unsafe fn hint(&self, hwnd: HWND) {
+        let enabled = checked(hwnd, jumps::ENABLE);
+        let hint = match (enabled, self.jumps.len()) {
+            (false, 0) => "可先测试连接，测试失败仍可保存。".into(),
+            (false, _) => "已取消跳板，保存后将移除跳板配置。".into(),
+            (true, 0) => "请从本机出发，按连接顺序添加跳板。".into(),
+            (true, count) => format!("共 {count} 跳，将按列表顺序连接目标主机。"),
+        };
+        self.status(hwnd, &hint, MUTED);
+    }
+
     unsafe fn reset(&mut self, hwnd: HWND) {
         self.pending = None;
         self.failure = None;
         KillTimer(hwnd, TEST);
         EnableWindow(GetDlgItem(hwnd, TEST as i32), 1);
-        self.status(hwnd, "", MUTED);
+        self.hint(hwnd);
     }
 
     unsafe fn test(&mut self, hwnd: HWND, controls: &[HWND]) -> io::Result<()> {
@@ -213,7 +274,7 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
     form(
         owner,
         title,
-        vec![("名称", value.to_owned(), false)],
+        vec![("名称", value.to_owned(), Field::Text)],
         None,
         None,
         &|_, controls, _| {
@@ -232,7 +293,7 @@ pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> remote::Comm
     let choice = form(
         owner,
         "远端文件已更改",
-        vec![("另存名称", remote::copy_name(name, false, 1), false)],
+        vec![("另存名称", remote::copy_name(name, false, 1), Field::Text)],
         None,
         Some((name, overwrite)),
         &|_, controls, _| {
@@ -255,7 +316,7 @@ pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> remote::Comm
 unsafe fn form(
     owner: HWND,
     title: &str,
-    fields: Vec<(&str, String, bool)>,
+    fields: Vec<Input<'_>>,
     connection: Option<Connection<'_>>,
     conflict: Option<(&str, bool)>,
     validate: &Validate<'_>,
@@ -274,7 +335,7 @@ unsafe fn form(
     let width = s(510);
     let height = s(112
         + i32::from(conflict.is_some()) * 74
-        + 42 * (form.fields.len() as i32 + 2 * i32::from(form.connection.is_some())));
+        + 42 * (form.fields.len() as i32 + 4 * i32::from(form.connection.is_some())));
     let mut owner_rect = RECT::default();
     GetWindowRect(owner, &mut owner_rect);
     let hwnd = CreateWindowExW(
@@ -410,12 +471,12 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     );
                     y += 42;
                 }
-                for (i, (title, value, password)) in form.fields.iter().enumerate() {
+                for (i, (title, value, field)) in form.fields.iter().enumerate() {
                     let name = child(hwnd, "STATIC", title, WS_VISIBLE | 0x0200, 0, 0);
                     set_font(name, form.font);
                     MoveWindow(name, s(18), s(y), s(138), s(30), 0);
                     let mut style = WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32;
-                    if *password {
+                    if matches!(field, Field::Password { .. }) {
                         style |= ES_PASSWORD as u32;
                     }
                     let edit = child(
@@ -424,17 +485,21 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         value,
                         style,
                         WS_EX_CLIENTEDGE,
-                        (100 + i) as u16,
+                        match field {
+                            Field::Password { .. } => 105,
+                            Field::KeyFile => KEY_PATH as u16,
+                            Field::Text => (100 + i) as u16,
+                        },
                     );
                     SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
                     set_font(edit, form.font);
-                    let width = match i {
-                        5 => 166,
-                        6 => 232,
-                        _ => 306,
+                    let width = match field {
+                        Field::Password { .. } => 166,
+                        Field::KeyFile => 232,
+                        Field::Text => 306,
                     };
                     MoveWindow(edit, s(164), s(y), s(width), s(30), 0);
-                    if i == 5 {
+                    if let Field::Password { key } = *field {
                         let check = child(
                             hwnd,
                             "BUTTON",
@@ -445,13 +510,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         );
                         set_font(check, form.font);
                         MoveWindow(check, s(344), s(y), s(126), s(30), 0);
-                        let key = form
-                            .connection
-                            .as_ref()
-                            .and_then(|c| c.previous)
-                            .is_some_and(|p| p.key_file.is_some());
                         SendMessageW(check, BM_SETCHECK, key as usize, 0);
-                    } else if i == 6 {
+                    } else if matches!(field, Field::KeyFile) {
                         SendMessageW(
                             edit,
                             EM_SETCUEBANNER,
@@ -473,13 +533,16 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     form.edits.push(edit);
                     y += 42;
                 }
-                if form.connection.is_some() {
+                if let Some(connection) = &form.connection {
+                    jumps::create(hwnd, form.font, y, &connection.jumps);
+                    y += 84;
                     let status = child(hwnd, "STATIC", "", WS_VISIBLE | 0x0200, 0, STATUS as u16);
                     set_font(status, form.font);
                     MoveWindow(status, s(18), s(y), s(365), s(30), 0);
                     let details = child(hwnd, "BUTTON", "详情", WS_TABSTOP, 0, DETAILS as u16);
                     set_font(details, form.font);
                     MoveWindow(details, s(406), s(y), s(64), s(30), 0);
+                    connection.hint(hwnd);
                     y += 42;
                 }
                 let y = s(y + 6);
@@ -527,6 +590,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
+            WM_COMMAND if jumps::handles(wp) => {
+                jumps::command(hwnd, data, wp);
+                return 0;
+            }
             WM_COMMAND if wp == TEST => {
                 if let Some(connection) = &mut (*data).connection
                     && connection.pending.is_none()
@@ -549,8 +616,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             WM_COMMAND if wp >> 16 == EN_CHANGE as usize || wp == USE_KEY => {
-                if let Some(connection) = &mut (*data).connection
-                    && !GetDlgItem(hwnd, STATUS).is_null()
+                if !GetDlgItem(hwnd, STATUS).is_null()
+                    && let Some(connection) = &mut (*data).connection
                 {
                     connection.reset(hwnd);
                 }
@@ -602,7 +669,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_CLOSE => {
                 for (edit, field) in (*data).edits.iter().zip(&(*data).fields) {
-                    if field.2 {
+                    if matches!(field.2, Field::Password { .. }) {
                         label(*edit, "");
                         SendMessageW(*edit, EM_EMPTYUNDOBUFFER, 0, 0);
                     }

@@ -28,9 +28,9 @@ impl Endpoint {
             .host_key()
             .ok_or_else(|| failure("无法读取主机密钥。"))?;
         Ok(Self {
-            host: remote.profile.host.trim_matches(['[', ']']).into(),
-            port: remote.profile.port,
-            user: remote.profile.user.clone(),
+            host: remote.profile.target.host.trim_matches(['[', ']']).into(),
+            port: remote.profile.target.port,
+            user: remote.profile.target.user.clone(),
             key: STANDARD.encode(key),
         })
     }

@@ -1,5 +1,6 @@
 """Project-local, synthetic loopback SFTP fixture for the Windows acceptance tests."""
 import argparse
+from contextlib import suppress
 import base64
 import errno
 import os
@@ -21,6 +22,7 @@ class Login(paramiko.ServerInterface):
         self.monitor = options.monitor
         self.options = options
         self.samples = 0
+        self.forward = threading.Event()
 
     def check_channel_pty_request(self, channel, term, width, height, pixelwidth, pixelheight, modes):
         if not self.options.terminal or term != b"xterm-256color":
@@ -184,6 +186,14 @@ class Login(paramiko.ServerInterface):
                 if (username, password) == ("fixture", "loopback-fixture")
                 else paramiko.AUTH_FAILED)
 
+    def check_channel_direct_tcpip_request(self, chanid, origin, destination):
+        # These synthetic names are resolvable only by the loopback jump fixture.
+        if self.options.jump and destination in (
+                ("jump.internal", 2222), ("target.internal", 2200)):
+            self.forward.set()
+            return paramiko.OPEN_SUCCEEDED
+        return paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
     def check_channel_request(self, kind, channel_id):
         return (paramiko.OPEN_SUCCEEDED if kind == "session"
                 else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED)
@@ -275,6 +285,18 @@ for name in ("list_folder", "stat", "lstat", "open", "mkdir", "rmdir", "remove",
     setattr(Files, name, sftp_status(getattr(Files, name)))
 
 
+def bridge(source, dest):
+    try:
+        while data := source.recv(32768):
+            dest.sendall(data)
+    except (EOFError, OSError):
+        pass
+    finally:
+        for stream in (source, dest):
+            with suppress(EOFError, OSError):
+                stream.close()
+
+
 def serve(sock, key, root, options):
     # Paramiko only implements server-side group exchange when a moduli file exists.
     with paramiko.Transport(sock, disabled_algorithms={"kex": [
@@ -283,9 +305,17 @@ def serve(sock, key, root, options):
         transport.add_server_key(key)
         transport.set_subsystem_handler("sftp", paramiko.SFTPServer, Files, root)
         try:
-            transport.start_server(server=Login(root, options))
+            login = Login(root, options)
+            transport.start_server(server=login)
             while transport.is_active():
-                time.sleep(0.2)
+                if login.forward.wait(0.1):
+                    channel = transport.accept(3)
+                    if channel is None:
+                        break
+                    with socket.create_connection(("127.0.0.1", options.port)) as dest:
+                        threading.Thread(target=bridge, args=(channel, dest), daemon=True).start()
+                        bridge(dest, channel)
+                    break
         except (EOFError, OSError, paramiko.SSHException):
             pass
 
@@ -293,6 +323,7 @@ def serve(sock, key, root, options):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base", type=Path)
+    parser.add_argument("--jump", action="store_true", help="forward synthetic hosts to this fixture only")
     parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
     parser.add_argument("--terminal", action="store_true", help="serve a synthetic interactive PTY")
     parser.add_argument("--tar", choices=["ok", "fail"], help="simulate tar streaming or partial failure")
@@ -316,7 +347,8 @@ def main():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        (options.base / "port").write_text(str(listener.getsockname()[1]), encoding="ascii")
+        options.port = listener.getsockname()[1]
+        (options.base / "port").write_text(str(options.port), encoding="ascii")
         while True:
             sock, _ = listener.accept()
             threading.Thread(target=serve, args=(sock, key, root, options), daemon=True).start()

@@ -358,7 +358,7 @@ impl App {
         SendMessageW(self.list, WM_SETREDRAW, 0, 0);
         SendMessageW(self.list, LVM_DELETEALLITEMS, 0, 0);
         for (index, profile) in self.profiles.items().iter().enumerate() {
-            if [&profile.name, &profile.host, &profile.user]
+            if [&profile.name, &profile.target.host, &profile.target.user]
                 .iter()
                 .any(|field| field.to_lowercase().contains(&filter))
             {
@@ -367,8 +367,8 @@ impl App {
                     self.filtered.len(),
                     &[
                         &profile.name,
-                        &format!("{}:{}", profile.host, profile.port),
-                        &profile.user,
+                        &format!("{}:{}", profile.target.host, profile.target.port),
+                        &profile.target.user,
                     ],
                 );
                 self.filtered.push(index);

@@ -26,11 +26,12 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 ## 第一次连接
 
-在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **380 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
+在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **410 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
 
 1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
 2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名。输入密码，或勾选 **使用 SSH Key** 免填密码。私钥文件留空时，轻栈先尝试 SSH 代理，再尝试用户目录下的 `.ssh/id_rsa`。也可点 **浏览…** 指定无口令的 RSA PEM 私钥。对于 OpenSSH 格式或有口令的密钥，请先加载到 SSH 代理。
-3. 填写连接后要打开的**远程路径**。可先点 **连通测试** 检查 SSH 登录和 SFTP 目录访问权限。测试会核对已有指纹，不记录新指纹。测试失败可点 **详情** 查看原因，仍能点 **保存**。双击已保存的连接即可登录。
+3. 如需经过跳板机，勾选 **SSH 跳板**，按从本机到目标机的顺序逐台 **添加**。每跳可独立填写账号、端口和密码或选择密钥。选中跳板后可编辑、移除或调整顺序。目标机只填在主表单中。跳板机需允许 SSH TCP 转发，下一跳的主机名由上一跳解析。取消勾选并保存会删除此连接的跳板配置。
+4. 填写连接后要打开的**远程路径**。可先点 **连通测试** 检查 SSH 登录和 SFTP 目录访问权限。测试会核对已有指纹，不记录新指纹。测试失败可点 **详情** 查看原因，仍能点 **保存**。双击已保存的连接即可登录。
 
 | 主机系统 | 用户名 | 远程路径示例 |
 | --- | --- | --- |
@@ -121,7 +122,7 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 先核对地址、端口和登录账户。密码变更后，选中档案点 **编辑**，输入新密码并保存。密码模式下编辑时留空会保留原密码。切换为密钥模式并保存会移除原密码，轻栈只记录私钥路径。
 
-轻栈首次连接会记录主机密钥指纹。以后指纹不匹配时会中止连接，请先向服务器管理员核实变更原因。连接空闲时，轻栈每 30 秒发送一次保活消息。文件操作和回传前如发现掉线，会尝试重新连接并核对指纹。传输中断后，请检查目标文件再重试。
+轻栈首次连接会记录主机密钥指纹。使用跳板时会按连接路径逐跳校验指纹。以后指纹不匹配时会中止连接，请先向服务器管理员核实变更原因。连接空闲时，轻栈每 30 秒发送一次保活消息。文件操作和回传前如发现掉线，会尝试重新连接并核对指纹。传输中断后，请检查目标文件再重试。
 
 </details>
 
@@ -187,7 +188,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 回环测试需要项目内的 Python 和 Paramiko。先在单独的终端启动仅监听 `127.0.0.1` 的测试服务。
 
 ```powershell
-.\.work\python\python.exe -B scripts/sftp-fixture.py .work/fixture
+.\.work\python\Scripts\python.exe -B scripts/sftp-fixture.py .work/fixture --jump
 ```
 
 再在项目根目录运行测试和截图脚本。截图与控件坐标保存在 `.verify`。
@@ -200,6 +201,6 @@ pwsh -NoProfile -File scripts/capture.ps1 -Stage check
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT
 ```
 
-启动测试服务时加 `--monitor` 可生成主机监控样例。加 `--terminal` 可模拟交互式终端，截图时把 `-View remote` 换成 `-View terminal-right` 或 `-View terminal-bottom`。加 `--tar ok` 或 `--tar fail` 可分别模拟打包成功或中途失败，运行测试前请把 `$env:SFTPIER_FIXTURE_TAR` 设为对应的 `ok` 或 `fail`，默认值为 `off`。
+使用 `--jump` 启动回环服务后，可用 `-View probe-jump` 验证两跳登录、保存和终端连接，需同时启用 `--terminal`。启动测试服务时加 `--monitor` 可生成主机监控样例。加 `--terminal` 可模拟交互式终端，截图时把 `-View remote` 换成 `-View terminal-right` 或 `-View terminal-bottom`。加 `--tar ok` 或 `--tar fail` 可分别模拟打包成功或中途失败，运行测试前请把 `$env:SFTPIER_FIXTURE_TAR` 设为对应的 `ok` 或 `fail`，默认值为 `off`。
 
 </details>

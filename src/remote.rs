@@ -1,5 +1,5 @@
 use crate::{
-    config::{Platform, Profile, atomic_json},
+    config::{Endpoint, Platform, Profile, atomic_json},
     editor::{Editing, Update},
     transfer::{self, Progress, Stop, Transfer},
 };
@@ -14,6 +14,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+mod jump;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -559,13 +561,42 @@ pub(crate) fn authenticate(
     timeout_ms: u32,
     policy: HostPolicy,
 ) -> Result<Session> {
+    let mut stream = stream;
+    let mut route = String::new();
+    for (i, hop) in profile.jumps.iter().enumerate() {
+        let next = profile.jumps.get(i + 1).unwrap_or(&profile.target);
+        route.push_str(&hop.address());
+        let session = login(stream, hop, &route, base, timeout_ms, policy)
+            .map_err(|e| failure(format!("第 {} 跳 {} 登录失败：{e}", i + 1, hop.address())))?;
+        stream = jump::forward(session, next).map_err(|e| {
+            failure(format!(
+                "第 {} 跳 {} 无法转发到 {}：{e}",
+                i + 1,
+                hop.address(),
+                next.address()
+            ))
+        })?;
+        route.push_str(" → ");
+    }
+    route.push_str(&profile.target.address());
+    login(stream, &profile.target, &route, base, timeout_ms, policy)
+}
+
+fn login(
+    stream: TcpStream,
+    profile: &Endpoint,
+    route: &str,
+    base: &Path,
+    timeout_ms: u32,
+    policy: HostPolicy,
+) -> Result<Session> {
     let mut session = Session::new()?;
     session.set_tcp_stream(stream);
     session.set_timeout(timeout_ms);
     session
         .handshake()
         .map_err(|e| failure(format!("SSH 握手失败：{e}")))?;
-    verify_host(&session, profile, base, policy)?;
+    verify_host(&session, route, base, policy)?;
     if let Some(key) = &profile.key_file {
         authenticate_key(&session, &profile.user, key)?;
         return Ok(session);
@@ -614,6 +645,14 @@ fn authenticate_key(session: &Session, user: &str, key: &Path) -> Result<()> {
 }
 
 pub(crate) fn dial(profile: &Profile) -> Result<TcpStream> {
+    if let Some(first) = profile.jumps.first() {
+        return dial_endpoint(first)
+            .map_err(|e| failure(format!("第 1 跳 {} 连接失败：{e}", first.address())));
+    }
+    dial_endpoint(&profile.target)
+}
+
+fn dial_endpoint(profile: &Endpoint) -> Result<TcpStream> {
     let (tx, rx) = mpsc::sync_channel(1);
     let host = profile
         .host
@@ -649,12 +688,7 @@ pub(crate) fn dial(profile: &Profile) -> Result<TcpStream> {
     ))
 }
 
-fn verify_host(
-    session: &Session,
-    profile: &Profile,
-    base: &Path,
-    policy: HostPolicy,
-) -> Result<()> {
+fn verify_host(session: &Session, endpoint: &str, base: &Path, policy: HostPolicy) -> Result<()> {
     let hash = session
         .host_key_hash(HashType::Sha256)
         .ok_or_else(|| failure("服务器未提供可校验的主机密钥。"))?;
@@ -662,19 +696,14 @@ fn verify_host(
     let _lock = crate::config::data_lock(base)?;
     let path = base.join("known-hosts.json");
     let mut hosts = crate::config::known_hosts(base)?;
-    let endpoint = format!(
-        "[{}]:{}",
-        profile.host.trim_matches(['[', ']']).to_lowercase(),
-        profile.port
-    );
-    match hosts.get(&endpoint) {
+    match hosts.get(endpoint) {
         Some(expected) if expected != &fingerprint => Err(failure(format!(
             "服务器主机密钥已变更。连接已中止。\n{endpoint}\n已保存 {expected}\n当前 {fingerprint}"
         ))),
         Some(_) => Ok(()),
         None if matches!(policy, HostPolicy::Probe) => Ok(()),
         None if matches!(policy, HostPolicy::Remember) => {
-            hosts.insert(endpoint, fingerprint);
+            hosts.insert(endpoint.to_owned(), fingerprint);
             atomic_json(&path, &hosts)?;
             Ok(())
         }
@@ -971,6 +1000,84 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires project-local SFTP fixture with --jump"]
+    fn two_jump_login_transfer_and_reconnect() -> Result<()> {
+        use crate::config::Login;
+        use std::io::{Read, Write};
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(crate::editor::unique_id());
+        fs::create_dir(&base)?;
+        let password = || Zeroizing::new("loopback-fixture".to_string());
+        let mut profile = Profile::new(
+            "跳板".into(),
+            "target.internal".into(),
+            2200,
+            "fixture".into(),
+            "/".into(),
+            password(),
+            None,
+        )?;
+        profile.jumps = vec![
+            Endpoint::new(
+                "127.0.0.1".into(),
+                std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
+                "fixture".into(),
+                password(),
+                None,
+            )?,
+            Endpoint::new(
+                "jump.internal".into(),
+                2222,
+                "fixture".into(),
+                Login::Key(std::env::var("SFTPIER_FIXTURE_KEY")?.into()),
+                None,
+            )?,
+        ];
+        let json = serde_json::to_string(&profile)?;
+        assert!(!json.contains("loopback-fixture"));
+        assert_eq!(profile, serde_json::from_str(&json)?);
+        probe(&profile, &base)?;
+        assert!(crate::config::known_hosts(&base)?.is_empty());
+        let mut remote = Remote::connect(&profile, &base)?;
+        let mut pins = crate::config::known_hosts(&base)?;
+        assert_eq!(pins.len(), 3);
+        let path = Path::new("/jump-transfer.bin");
+        let payload = (0..=255u8)
+            .cycle()
+            .take(3 * 1024 * 1024)
+            .collect::<Vec<_>>();
+        let mut file = remote.sftp.create(path)?;
+        file.write_all(&payload)?;
+        file.close()?;
+        remote.interrupt();
+        remote.ensure_connected()?;
+        let mut copy = Vec::new();
+        remote.sftp.open(path)?.read_to_end(&mut copy)?;
+        assert_eq!(copy.len(), payload.len());
+        assert!(copy == payload);
+        remote.sftp.unlink(path)?;
+        let mut denied = profile.clone();
+        denied.target.port = 2201;
+        assert!(
+            probe(&denied, &base)
+                .unwrap_err()
+                .to_string()
+                .contains("第 2 跳")
+        );
+        let (_, pin) = pins
+            .iter_mut()
+            .find(|(name, _)| name.ends_with("[jump.internal]:2222"))
+            .unwrap();
+        *pin = "SHA256:changed".into();
+        atomic_json(&base.join("known-hosts.json"), &pins)?;
+        let err = probe(&profile, &base).unwrap_err().to_string();
+        assert!(err.contains("第 2 跳") && err.contains("已变更"));
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires project-local loopback SFTP fixture"]
     fn key_login_and_reconnect() -> Result<()> {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1000,7 +1107,7 @@ mod tests {
         remote.interrupt();
         remote.ensure_connected()?;
         assert_eq!(remote.browse("/")?.path, "/");
-        profile.key_file = Some(base.join("missing.pem"));
+        profile.target.key_file = Some(base.join("missing.pem"));
         assert!(Remote::connect(&profile, &base).is_err());
         fs::remove_dir_all(base)?;
         Ok(())

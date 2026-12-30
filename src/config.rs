@@ -42,20 +42,28 @@ impl Platform {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
-    pub host: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    pub user: String,
+    #[serde(flatten)]
+    pub target: Endpoint,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jumps: Vec<Endpoint>,
     #[serde(default = "default_path")]
     pub path: String,
     #[serde(default)]
     pub platform: Platform,
+    #[serde(flatten)]
+    extra: Extensions,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    pub user: String,
     /// An empty path means agent/default identity. None keeps legacy password login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<PathBuf>,
     secret: Vec<u8>,
-    #[serde(flatten)]
-    extra: Extensions,
 }
 
 fn default_port() -> u16 {
@@ -77,19 +85,17 @@ impl From<Zeroizing<String>> for Login {
     }
 }
 
-impl Profile {
+impl Endpoint {
     pub fn new(
-        name: String,
         host: String,
         port: u16,
         user: String,
-        path: String,
         login: impl Into<Login>,
         previous: Option<&Self>,
     ) -> io::Result<Self> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if name.is_empty() || host.is_empty() || user.is_empty() || port == 0 {
-            return Err(invalid("请输入名称、主机、端口和用户名。"));
+        if host.is_empty() || user.is_empty() || port == 0 {
+            return Err(invalid("请输入主机、端口和用户名。"));
         }
         if host.contains(char::is_whitespace) || host.contains(['/', '\\', '\0']) {
             return Err(invalid("主机应为主机名或 IP 地址。"));
@@ -104,6 +110,45 @@ impl Profile {
             }
             Login::Password(password) => (None, protect(password.as_bytes())?),
         };
+        Ok(Self {
+            host,
+            port,
+            user,
+            key_file,
+            secret,
+        })
+    }
+
+    pub fn address(&self) -> String {
+        format!(
+            "[{}]:{}",
+            self.host.trim_matches(['[', ']']).to_lowercase(),
+            self.port
+        )
+    }
+
+    pub fn password(&self) -> io::Result<Zeroizing<String>> {
+        unprotect(&self.secret)
+    }
+}
+
+impl Profile {
+    pub fn new(
+        name: String,
+        host: String,
+        port: u16,
+        user: String,
+        path: String,
+        login: impl Into<Login>,
+        previous: Option<&Self>,
+    ) -> io::Result<Self> {
+        if name.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "请输入连接名称。",
+            ));
+        }
+        let target = Endpoint::new(host, port, user, login, previous.map(|p| &p.target))?;
         let path = if path.is_empty() {
             default_path()
         } else {
@@ -111,24 +156,18 @@ impl Profile {
         };
         Ok(Self {
             name,
-            host,
-            port,
-            user,
+            target,
+            jumps: Vec::new(),
             path,
             platform: previous.map_or_default(|profile| profile.platform),
-            key_file,
-            secret,
             extra: previous.map_or_default(|profile| profile.extra.clone()),
         })
-    }
-
-    pub fn password(&self) -> io::Result<Zeroizing<String>> {
-        unprotect(&self.secret)
     }
 
     pub fn reserve(&self) -> io::Result<OwnedHandle> {
         use sha2::{Digest, Sha256};
         let host = self
+            .target
             .host
             .trim_matches(['[', ']'])
             .trim_end_matches('.')
@@ -137,11 +176,17 @@ impl Profile {
             .parse::<std::net::IpAddr>()
             .map_or(host, |ip| ip.to_string());
         let user = if self.platform == Platform::Windows {
-            self.user.to_lowercase()
+            self.target.user.to_lowercase()
         } else {
-            self.user.clone()
+            self.target.user.clone()
         };
-        let hash = Sha256::digest(format!("{host}\0{}\0{user}", self.port));
+        let mut digest = Sha256::new();
+        for jump in &self.jumps {
+            digest.update(jump.address());
+            digest.update([0]);
+        }
+        digest.update(format!("{host}\0{}\0{user}", self.target.port));
+        let hash = digest.finalize();
         let name = crate::win::wide(&format!(r"Local\SftPier.Connection.{hash:x}"));
         // Object lifetime, not thread ownership, spans reconnects and monitoring.
         unsafe {
@@ -452,8 +497,8 @@ mod tests {
             let key = make(Login::Key(path.clone()), Some(&password)).unwrap();
             let saved: Profile =
                 serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
-            assert_eq!(saved.key_file, Some(path));
-            assert!(saved.secret.is_empty());
+            assert_eq!(saved.target.key_file, Some(path));
+            assert!(saved.target.secret.is_empty());
             assert!(make(Login::Password(Zeroizing::default()), Some(&saved)).is_err());
         }
     }
@@ -512,14 +557,14 @@ mod tests {
         assert_eq!(profiles.items().len(), 2);
         let first = &profiles.items()[0];
         assert_eq!(first.platform, Platform::Linux);
-        assert_eq!(first.port, 22);
+        assert_eq!(first.target.port, 22);
         assert_eq!(first.path, ".");
-        assert_eq!(first.secret, secret);
+        assert_eq!(first.target.secret, secret);
         let edited = Profile::new(
             "编辑后".into(),
-            first.host.clone(),
-            first.port,
-            first.user.clone(),
+            first.target.host.clone(),
+            first.target.port,
+            first.target.user.clone(),
             first.path.clone(),
             Zeroizing::default(),
             Some(first),
@@ -533,7 +578,7 @@ mod tests {
         assert_eq!(known_hosts(&base)?, known_hosts(&legacy)?);
         let mut reopened = Profiles::open_migrating(base.clone(), &moved)?;
         assert_eq!(reopened.items(), profiles.items());
-        assert_eq!(&*reopened.items()[0].password()?, "migration-test");
+        assert_eq!(&*reopened.items()[0].target.password()?, "migration-test");
         reopened.change(Some(1), None)?;
         reopened.change(Some(0), None)?;
         assert!(Profiles::open_migrating(base, &legacy)?.items().is_empty());
@@ -612,12 +657,12 @@ mod tests {
         assert!(store.change(Some(0), None).is_err());
         assert_eq!(store.items().len(), 2);
         let mut alias = store.items()[0].clone();
-        alias.host = "LOCALHOST.".into();
+        alias.target.host = "LOCALHOST.".into();
         alias.path = "/srv".into();
         alias.name = "别名".into();
         let lease = store.items()[0].reserve().unwrap();
         assert!(alias.reserve().is_err());
-        alias.port += 1;
+        alias.target.port += 1;
         assert!(alias.reserve().is_ok());
         drop(lease);
         assert!(store.items()[0].reserve().is_ok());
@@ -642,7 +687,7 @@ mod tests {
         assert_eq!(second.items(), store.items());
         assert_eq!(store.items().len(), 1);
         assert_eq!(
-            &*store.items()[0].password().unwrap(),
+            &*store.items()[0].target.password().unwrap(),
             "round-trip-credential"
         );
         drop(store);
