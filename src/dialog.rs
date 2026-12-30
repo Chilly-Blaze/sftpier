@@ -24,7 +24,7 @@ mod jumps;
 #[derive(Clone, Copy)]
 enum Field {
     Text,
-    Password { key: bool },
+    Password { key: bool, saved: bool },
     KeyFile,
 }
 type Input<'a> = (&'a str, String, Field);
@@ -39,9 +39,13 @@ const KEY_PATH: i32 = 106;
 const TEST: usize = 7;
 const STATUS: i32 = 8;
 const DETAILS: usize = 9;
+const PASSWORD: usize = 17;
+const ADVANCED: usize = 18;
+const ROW: i32 = 42;
 const CLASS: &str = "SftPier.Form";
 
 struct Connection<'a> {
+    expanded: bool,
     jumps: Vec<Endpoint>,
     base: &'a Path,
     pending: Option<mpsc::Receiver<Result<(), String>>>,
@@ -93,6 +97,7 @@ pub unsafe fn profile(owner: HWND, base: &Path, previous: Option<&Profile>) -> O
         },
         fields,
         Some(Connection {
+            expanded: false,
             jumps: previous.map_or_default(|p| p.jumps.clone()),
             base,
             pending: None,
@@ -129,13 +134,12 @@ fn endpoint_fields(previous: Option<&Endpoint>, user: &str) -> Vec<Input<'static
             Field::Text,
         ),
         (
-            if previous.is_some() && key.is_none() {
-                "密码（留空保留）"
-            } else {
-                "密码"
-            },
+            "密码",
             String::new(),
-            Field::Password { key: key.is_some() },
+            Field::Password {
+                key: key.is_some(),
+                saved: previous.is_some() && key.is_none(),
+            },
         ),
         (
             "私钥文件",
@@ -215,10 +219,10 @@ impl Connection<'_> {
     unsafe fn hint(&self, hwnd: HWND) {
         let enabled = checked(hwnd, jumps::ENABLE);
         let hint = match (enabled, self.jumps.len()) {
-            (false, 0) => "可先测试连接，测试失败仍可保存。".into(),
-            (false, _) => "已取消跳板，保存后将移除跳板配置。".into(),
-            (true, 0) => "请从本机出发，按连接顺序添加跳板。".into(),
-            (true, count) => format!("共 {count} 跳，将按列表顺序连接目标主机。"),
+            (false, 0) => String::new(),
+            (false, _) => "保存后将移除跳板配置。".into(),
+            (true, 0) => "请按连接顺序添加跳板。".into(),
+            (true, count) => format!("共 {count} 跳，按列表顺序连接。"),
         };
         self.status(hwnd, &hint, MUTED);
     }
@@ -242,7 +246,7 @@ impl Connection<'_> {
         self.pending = Some(rx);
         self.failure = None;
         EnableWindow(GetDlgItem(hwnd, TEST as i32), 0);
-        self.status(hwnd, "正在测试 SSH 登录和远程路径…", MUTED);
+        self.status(hwnd, "正在测试连接…", MUTED);
         SetTimer(hwnd, TEST, 100, None);
         Ok(())
     }
@@ -256,11 +260,7 @@ impl Connection<'_> {
         };
         self.reset(hwnd);
         match result {
-            Ok(()) => self.status(
-                hwnd,
-                "测试成功，已登录并打开远程目录。",
-                STATUS_TEXT_SUCCESS,
-            ),
+            Ok(()) => self.status(hwnd, "测试成功，远程目录可用。", STATUS_TEXT_SUCCESS),
             Err(e) => {
                 self.failure = Some(e);
                 self.status(hwnd, "测试失败，仍可保存此连接。", FAILURE);
@@ -332,10 +332,8 @@ unsafe fn form(
         brush: CreateSolidBrush(CANVAS),
     };
     let s = |n| scale(owner, n);
-    let width = s(510);
-    let height = s(112
-        + i32::from(conflict.is_some()) * 74
-        + 42 * (form.fields.len() as i32 + 4 * i32::from(form.connection.is_some())));
+    let width = s(510 + form.auth_margin());
+    let height = s(form.height());
     let mut owner_rect = RECT::default();
     GetWindowRect(owner, &mut owner_rect);
     let hwnd = CreateWindowExW(
@@ -409,11 +407,120 @@ unsafe fn checked(hwnd: HWND, id: usize) -> bool {
     SendMessageW(GetDlgItem(hwnd, id as i32), BM_GETCHECK, 0, 0) == 1
 }
 
+impl Form<'_> {
+    fn auth_margin(&self) -> i32 {
+        if self
+            .fields
+            .iter()
+            .any(|(_, _, f)| matches!(f, Field::KeyFile))
+        {
+            14
+        } else {
+            0
+        }
+    }
+
+    fn rows(&self) -> i32 {
+        // Password and key share one row. Advanced controls are only laid out when open.
+        let fields = self
+            .fields
+            .iter()
+            .filter(|(_, _, field)| !matches!(field, Field::KeyFile))
+            .count() as i32;
+        fields
+            + self
+                .connection
+                .as_ref()
+                .map_or(0, |c| 2 + if c.expanded { jumps::ROWS } else { 0 })
+    }
+
+    fn height(&self) -> i32 {
+        112 + i32::from(self.conflict.is_some()) * 74 + ROW * self.rows()
+    }
+}
+
+unsafe fn expand(hwnd: HWND, form: &mut Form<'_>) {
+    let Some(connection) = &mut form.connection else {
+        return;
+    };
+    connection.expanded = !connection.expanded;
+    let expanded = connection.expanded;
+    let s = |n| scale(hwnd, n);
+    let mut bounds = RECT::default();
+    GetWindowRect(hwnd, &mut bounds);
+    let height = s(form.height());
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut top = bounds.top;
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
+        top = top.min(info.rcWork.bottom - height).max(info.rcWork.top);
+    }
+    SendMessageW(hwnd, WM_SETREDRAW, 0, 0);
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        bounds.left,
+        top,
+        bounds.right - bounds.left,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    label(
+        GetDlgItem(hwnd, ADVANCED as i32),
+        if expanded {
+            "高级设置  ▴"
+        } else {
+            "高级设置  ▾"
+        },
+    );
+    jumps::show(hwnd, expanded);
+    for (id, x) in [
+        (TEST, 18),
+        (ACCEPT, 274 + form.auth_margin()),
+        (CANCEL, 378 + form.auth_margin()),
+    ] {
+        MoveWindow(
+            GetDlgItem(hwnd, id as i32),
+            s(x),
+            s(24 + ROW * form.rows()),
+            s(92),
+            s(33),
+            0,
+        );
+    }
+    SendMessageW(hwnd, WM_SETREDRAW, 1, 0);
+    RedrawWindow(
+        hwnd,
+        null_mut(),
+        null_mut(),
+        RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN,
+    );
+}
+
 unsafe fn update_login(hwnd: HWND) {
     let key = checked(hwnd, USE_KEY);
-    EnableWindow(GetDlgItem(hwnd, 105), (!key).into());
-    EnableWindow(GetDlgItem(hwnd, KEY_PATH), key.into());
-    EnableWindow(GetDlgItem(hwnd, BROWSE_KEY as i32), key.into());
+    for (id, show) in [(105, !key), (KEY_PATH, key), (BROWSE_KEY as i32, key)] {
+        ShowWindow(GetDlgItem(hwnd, id), if show { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+unsafe fn auth_options(hwnd: HWND, font: HFONT, y: i32, key: bool) {
+    let s = |n| scale(hwnd, n);
+    for (id, title, x, width, active) in [
+        (PASSWORD, "密码", 18, 59, !key),
+        (USE_KEY, "私钥文件", 79, 84, key),
+    ] {
+        let style = WS_VISIBLE
+            | BS_AUTORADIOBUTTON as u32
+            | if id == PASSWORD { WS_GROUP } else { 0 }
+            | if active { WS_TABSTOP } else { 0 };
+        let radio = child(hwnd, "BUTTON", title, style, 0, id as u16);
+        set_font(radio, font);
+        MoveWindow(radio, s(x), s(y), s(width), s(30), 0);
+        SendMessageW(radio, BM_SETCHECK, active as usize, 0);
+    }
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -430,6 +537,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 form.font = font(hwnd, 16, FW_NORMAL as i32);
                 let s = |n| scale(hwnd, n);
                 let mut y = 18;
+                let margin = form.auth_margin();
                 if let Some((name, _)) = form.conflict {
                     let file = child(hwnd, "STATIC", name, WS_VISIBLE | 0x4080, 0, 0);
                     let hint = child(
@@ -459,7 +567,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         PLATFORM as u16,
                     );
                     set_font(combo, form.font);
-                    MoveWindow(combo, s(164), s(y), s(306), s(110), 0);
+                    MoveWindow(combo, s(164 + margin), s(y), s(306), s(110), 0);
                     for name in ["Linux", "Windows"] {
                         SendMessageW(combo, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
                     }
@@ -472,12 +580,19 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     y += 42;
                 }
                 for (i, (title, value, field)) in form.fields.iter().enumerate() {
-                    let name = child(hwnd, "STATIC", title, WS_VISIBLE | 0x0200, 0, 0);
-                    set_font(name, form.font);
-                    MoveWindow(name, s(18), s(y), s(138), s(30), 0);
-                    let mut style = WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32;
-                    if matches!(field, Field::Password { .. }) {
-                        style |= ES_PASSWORD as u32;
+                    let mut style = WS_TABSTOP | ES_AUTOHSCROLL as u32;
+                    match *field {
+                        Field::Text => {
+                            let name = child(hwnd, "STATIC", title, WS_VISIBLE | 0x0200, 0, 0);
+                            set_font(name, form.font);
+                            MoveWindow(name, s(18), s(y), s(138), s(30), 0);
+                            style |= WS_VISIBLE;
+                        }
+                        Field::Password { key, .. } => {
+                            auth_options(hwnd, form.font, y, key);
+                            style |= WS_GROUP | ES_PASSWORD as u32;
+                        }
+                        Field::KeyFile => {}
                     }
                     let edit = child(
                         hwnd,
@@ -493,31 +608,46 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     );
                     SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
                     set_font(edit, form.font);
-                    let width = match field {
-                        Field::Password { .. } => 166,
-                        Field::KeyFile => 232,
-                        Field::Text => 306,
+                    let width = if matches!(field, Field::KeyFile) {
+                        232
+                    } else {
+                        306
                     };
-                    MoveWindow(edit, s(164), s(y), s(width), s(30), 0);
-                    if let Field::Password { key } = *field {
-                        let check = child(
-                            hwnd,
-                            "BUTTON",
-                            "使用 SSH Key",
-                            WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-                            0,
-                            USE_KEY as u16,
+                    MoveWindow(edit, s(164 + margin), s(y), s(width), s(30), 0);
+                    form.edits.push(edit);
+                    if let Field::Password { saved, .. } = field {
+                        if *saved {
+                            SendMessageW(
+                                edit,
+                                EM_SETCUEBANNER,
+                                1,
+                                wide("留空保留已保存的密码").as_ptr() as isize,
+                            );
+                        }
+                        continue;
+                    }
+                    if matches!(field, Field::KeyFile) {
+                        let path = remote::default_key()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let dc = GetDC(edit);
+                        let old = SelectObject(dc, form.font);
+                        let mut extent = SIZE::default();
+                        let units = wide(&path);
+                        GetTextExtentPoint32W(
+                            dc,
+                            units.as_ptr(),
+                            units.len() as i32 - 1,
+                            &mut extent,
                         );
-                        set_font(check, form.font);
-                        MoveWindow(check, s(344), s(y), s(126), s(30), 0);
-                        SendMessageW(check, BM_SETCHECK, key as usize, 0);
-                    } else if matches!(field, Field::KeyFile) {
-                        SendMessageW(
-                            edit,
-                            EM_SETCUEBANNER,
-                            1,
-                            wide("留空使用代理或默认密钥").as_ptr() as isize,
-                        );
+                        SelectObject(dc, old);
+                        ReleaseDC(edit, dc);
+                        let hint = if path.is_empty() || extent.cx > s(width - 8) {
+                            r"%USERPROFILE%\.ssh\id_rsa"
+                        } else {
+                            &path
+                        };
+                        SendMessageW(edit, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
                         let browse = child(
                             hwnd,
                             "BUTTON",
@@ -527,21 +657,30 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                             BROWSE_KEY as u16,
                         );
                         set_font(browse, form.font);
-                        MoveWindow(browse, s(406), s(y), s(64), s(30), 0);
+                        MoveWindow(browse, s(406 + margin), s(y), s(64), s(30), 0);
                         update_login(hwnd);
                     }
-                    form.edits.push(edit);
-                    y += 42;
+                    y += ROW;
                 }
                 if let Some(connection) = &form.connection {
-                    jumps::create(hwnd, form.font, y, &connection.jumps);
-                    y += 84;
+                    let advanced = child(
+                        hwnd,
+                        "BUTTON",
+                        "高级设置  ▾",
+                        WS_VISIBLE | WS_TABSTOP,
+                        0,
+                        ADVANCED as u16,
+                    );
+                    set_font(advanced, form.font);
+                    MoveWindow(advanced, s(18), s(y), s(116), s(30), 0);
+                    jumps::create(hwnd, form.font, 164 + margin, y + ROW, &connection.jumps);
+                    jumps::show(hwnd, false);
                     let status = child(hwnd, "STATIC", "", WS_VISIBLE | 0x0200, 0, STATUS as u16);
                     set_font(status, form.font);
-                    MoveWindow(status, s(18), s(y), s(365), s(30), 0);
+                    MoveWindow(status, s(164 + margin), s(y), s(238), s(30), 0);
                     let details = child(hwnd, "BUTTON", "详情", WS_TABSTOP, 0, DETAILS as u16);
                     set_font(details, form.font);
-                    MoveWindow(details, s(406), s(y), s(64), s(30), 0);
+                    MoveWindow(details, s(406 + margin), s(y), s(64), s(30), 0);
                     connection.hint(hwnd);
                     y += 42;
                 }
@@ -557,8 +696,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     buttons
                 } else {
                     vec![
-                        (ACCEPT, 274, "保存", BS_DEFPUSHBUTTON),
-                        (CANCEL, 378, "取消", BS_PUSHBUTTON),
+                        (ACCEPT, 274 + margin, "保存", BS_DEFPUSHBUTTON),
+                        (CANCEL, 378 + margin, "取消", BS_PUSHBUTTON),
                     ]
                 };
                 if form.connection.is_some() {
@@ -590,6 +729,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
+            WM_COMMAND if wp == ADVANCED => {
+                expand(hwnd, &mut *data);
+                return 0;
+            }
             WM_COMMAND if jumps::handles(wp) => {
                 jumps::command(hwnd, data, wp);
                 return 0;
@@ -615,13 +758,13 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
                 return 0;
             }
-            WM_COMMAND if wp >> 16 == EN_CHANGE as usize || wp == USE_KEY => {
+            WM_COMMAND if wp >> 16 == EN_CHANGE as usize || matches!(wp, USE_KEY | PASSWORD) => {
                 if !GetDlgItem(hwnd, STATUS).is_null()
                     && let Some(connection) = &mut (*data).connection
                 {
                     connection.reset(hwnd);
                 }
-                if wp == USE_KEY {
+                if matches!(wp, USE_KEY | PASSWORD) {
                     update_login(hwnd);
                 }
                 return 0;

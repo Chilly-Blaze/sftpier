@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','new-key','probe-ok','probe-fail','probe-jump','jump-edit','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','new-key','advanced','probe-ok','probe-fail','probe-jump','jump-edit','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -113,9 +113,16 @@ try {
             Start-Sleep -Milliseconds 20
         }
     }
-    if ($View -in 'new','new-windows','new-key','probe-ok','probe-fail','probe-jump','jump-edit') {
+    if ($View -in 'new','new-windows','new-key','advanced','probe-ok','probe-fail','probe-jump','jump-edit') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]103, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+        $advanced = [Capture]::GetDlgItem($handle, 18)
+        $jumps = [Capture]::GetDlgItem($handle, 10)
+        if ([Capture]::IsWindowVisible($jumps)) { throw 'Advanced settings should start collapsed' }
+        if ($View -in 'probe-jump','jump-edit','advanced') {
+            [void][Capture]::SendMessage($advanced, 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+            if (![Capture]::IsWindowVisible($jumps)) { throw 'Missing jump settings' }
+        }
         if ($View -in 'probe-jump','jump-edit') {
             [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 10), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
             foreach ($hop in 1,2,3) {
@@ -151,6 +158,10 @@ try {
                 Start-Sleep -Milliseconds 250
             }
         }
+        if ($View -eq 'probe-jump') {
+            [void][Capture]::SendMessage($advanced, 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+            if ([Capture]::IsWindowVisible($jumps) -or ![Capture]::Tree($handle).Contains('共 2 跳')) { throw 'Jump settings lost when collapsing' }
+        }
         if ($View.StartsWith('probe-')) {
             if (!$FixturePort) { throw 'Missing fixture port' }
             $password = if ($View -ne 'probe-fail') { 'loopback-fixture' } else { 'invalid' }
@@ -169,6 +180,9 @@ try {
         if ($View -eq 'new-key') {
             [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 5), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
         }
+        $keyMode = $View -in 'new-key','jump-edit'
+        if ([Capture]::IsWindowVisible([Capture]::GetDlgItem($handle,105)) -eq $keyMode -or
+            [Capture]::IsWindowVisible([Capture]::GetDlgItem($handle,106)) -ne $keyMode) { throw 'Expected only one login field' }
         if ($View -eq 'new-windows') {
             $system = [Capture]::GetDlgItem($handle, 3)
             [void][Capture]::SendMessage($system, 0x14e, [UIntPtr]1, [IntPtr]::Zero)

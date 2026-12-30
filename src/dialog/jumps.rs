@@ -1,5 +1,6 @@
 use super::*;
 
+pub(super) const ROWS: i32 = 2;
 pub(super) const ENABLE: usize = 10;
 const LIST: i32 = 11;
 const ADD: usize = 12;
@@ -7,6 +8,15 @@ const EDIT: usize = 13;
 const REMOVE: usize = 14;
 const UP: usize = 15;
 const DOWN: usize = 16;
+
+pub(super) unsafe fn show(hwnd: HWND, visible: bool) {
+    for id in ENABLE..=DOWN {
+        ShowWindow(
+            GetDlgItem(hwnd, id as i32),
+            if visible { SW_SHOW } else { SW_HIDE },
+        );
+    }
+}
 
 unsafe fn edit(owner: HWND, previous: Option<&Endpoint>) -> Option<Endpoint> {
     let result = std::cell::RefCell::new(None);
@@ -35,7 +45,7 @@ unsafe fn edit(owner: HWND, previous: Option<&Endpoint>) -> Option<Endpoint> {
     result.into_inner()
 }
 
-pub(super) unsafe fn create(hwnd: HWND, font: HFONT, y: i32, jumps: &[Endpoint]) {
+pub(super) unsafe fn create(hwnd: HWND, font: HFONT, x: i32, y: i32, jumps: &[Endpoint]) {
     let s = |n| scale(hwnd, n);
     let check = child(
         hwnd,
@@ -57,7 +67,7 @@ pub(super) unsafe fn create(hwnd: HWND, font: HFONT, y: i32, jumps: &[Endpoint])
         LIST as u16,
     );
     set_font(list, font);
-    MoveWindow(list, s(164), s(y), s(306), s(240), 0);
+    MoveWindow(list, s(x), s(y), s(306), s(240), 0);
     SendMessageW(list, CB_SETDROPPEDWIDTH, s(430) as usize, 0);
     for (i, (id, name)) in [
         (ADD, "添加"),
@@ -71,7 +81,7 @@ pub(super) unsafe fn create(hwnd: HWND, font: HFONT, y: i32, jumps: &[Endpoint])
     {
         let button = child(hwnd, "BUTTON", name, WS_VISIBLE | WS_TABSTOP, 0, id as u16);
         set_font(button, font);
-        MoveWindow(button, s(164 + 63 * i as i32), s(y + 42), s(54), s(30), 0);
+        MoveWindow(button, s(x + 63 * i as i32), s(y + 42), s(54), s(30), 0);
     }
     refresh(hwnd, jumps, 0);
 }

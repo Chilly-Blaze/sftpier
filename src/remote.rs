@@ -610,6 +610,10 @@ fn login(
     Ok(session)
 }
 
+pub(crate) fn default_key() -> Option<PathBuf> {
+    std::env::home_dir().map(|home| home.join(".ssh").join("id_rsa"))
+}
+
 fn authenticate_key(session: &Session, user: &str, key: &Path) -> Result<()> {
     if !key.as_os_str().is_empty() {
         if !key.is_file() {
@@ -633,11 +637,10 @@ fn authenticate_key(session: &Session, user: &str, key: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    if let Some(home) = std::env::home_dir() {
-        let key = home.join(".ssh").join("id_rsa");
-        if key.is_file() {
-            return authenticate_key(session, user, &key);
-        }
+    if let Some(key) = default_key()
+        && key.is_file()
+    {
+        return authenticate_key(session, user, &key);
     }
     Err(failure(
         "SSH 密钥认证失败。请将密钥加载到 SSH 代理，或选择 RSA PEM 私钥文件。",
