@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
 2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名。输入密码，或勾选 **使用 SSH Key** 免填密码。私钥文件留空时，轻栈先尝试 SSH 代理，再尝试用户目录下的 `.ssh/id_rsa`。也可点 **浏览…** 指定无口令的 RSA PEM 私钥。对于 OpenSSH 格式或有口令的密钥，请先加载到 SSH 代理。
-3. 填写连接后要打开的**远程路径**，点 **保存**，再双击刚保存的连接。
+3. 填写连接后要打开的**远程路径**。可先点 **连通测试** 检查 SSH 登录和 SFTP 目录访问权限。测试会核对已有指纹，不记录新指纹。测试失败可点 **详情** 查看原因，仍能点 **保存**。双击已保存的连接即可登录。
 
 | 主机系统 | 用户名 | 远程路径示例 |
 | --- | --- | --- |
@@ -194,6 +194,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 
 ```powershell
 $env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture/port
+$env:SFTPIER_FIXTURE_KEY = "$PWD\.work\fixture\fixture.pem"
 pwsh -NoProfile -File scripts/cargo.ps1 test --locked -- --include-ignored --skip packed_upload_resumes --skip stalled_archive --skip cancelling_sftp_cleanup
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT

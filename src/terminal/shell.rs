@@ -94,7 +94,13 @@ fn open(
     connection
         .set(Some(stream.try_clone()?))
         .map_err(|_| failure("连接已结束"))?;
-    let session = remote::authenticate(stream, profile, base, 8000, false)?;
+    let session = remote::authenticate(
+        stream,
+        profile,
+        base,
+        8000,
+        remote::HostPolicy::RequireKnown,
+    )?;
     session.set_keepalive(true, 30);
     let mut channel = session.channel_session()?;
     channel.handle_extended_data(ExtendedData::Merge)?;

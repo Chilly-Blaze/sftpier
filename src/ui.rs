@@ -1411,8 +1411,11 @@ impl App {
                     return;
                 }
                 let index = if id == EDIT { index } else { None };
-                let Some(profile) = dialog::profile(hwnd, index.map(|i| &self.profiles.items()[i]))
-                else {
+                let Some(profile) = dialog::profile(
+                    hwnd,
+                    &self.profiles.base,
+                    index.map(|i| &self.profiles.items()[i]),
+                ) else {
                     return;
                 };
                 self.profiles.change(index, Some(profile))

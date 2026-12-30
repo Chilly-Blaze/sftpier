@@ -1,6 +1,6 @@
 use crate::{
     config::{Platform, Profile},
-    remote::{Result, authenticated_session, failure},
+    remote::{HostPolicy, Result, authenticated_session, failure},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ssh2::{ExtendedData, Session};
@@ -87,7 +87,12 @@ impl Monitor {
             loop {
                 let result = (|| {
                     if session.is_none() {
-                        session = Some(authenticated_session(&profile, &base, 10_000, false)?);
+                        session = Some(authenticated_session(
+                            &profile,
+                            &base,
+                            10_000,
+                            HostPolicy::RequireKnown,
+                        )?);
                     }
                     sample(session.as_ref().unwrap(), &command, platform, &mut cpu)
                 })();

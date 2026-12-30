@@ -5,7 +5,7 @@ use crate::{
     remote,
     win::*,
 };
-use std::{io, ptr::null_mut};
+use std::{io, path::Path, ptr::null_mut, sync::mpsc, thread};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -26,14 +26,20 @@ const OVERWRITE: usize = 4;
 const USE_KEY: usize = 5;
 const BROWSE_KEY: usize = 6;
 const KEY_PATH: i32 = 106;
+const TEST: usize = 7;
+const STATUS: i32 = 8;
+const DETAILS: usize = 9;
 const CLASS: &str = "SftPier.Form";
 
 struct Connection<'a> {
+    base: &'a Path,
+    pending: Option<mpsc::Receiver<Result<(), String>>>,
+    failure: Option<String>,
     platform: Platform,
     previous: Option<&'a Profile>,
 }
 
-type Validate<'a> = dyn Fn(HWND, &[HWND], Option<Platform>) -> io::Result<()> + 'a;
+type Validate<'a> = dyn Fn(HWND, &[HWND], Option<&Connection<'_>>) -> io::Result<()> + 'a;
 
 struct Form<'a> {
     fields: Vec<(&'a str, String, bool)>,
@@ -50,7 +56,7 @@ pub unsafe fn register_form() -> io::Result<()> {
     register(CLASS, Some(dialog_proc))
 }
 
-pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile> {
+pub unsafe fn profile(owner: HWND, base: &Path, previous: Option<&Profile>) -> Option<Profile> {
     let platform = previous.map_or(Platform::Linux, |p| p.platform);
     let (user, path) = platform.defaults();
     let value = |f: fn(&Profile) -> &str| previous.map(f).unwrap_or_default().to_string();
@@ -91,43 +97,115 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
             "新建连接"
         },
         fields,
-        Some(Connection { platform, previous }),
+        Some(Connection {
+            base,
+            pending: None,
+            failure: None,
+            platform,
+            previous,
+        }),
         None,
-        &|hwnd, controls, platform| {
-            let port = text(controls[2]).trim().parse().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "端口必须介于 1 和 65535 之间。",
-                )
-            })?;
-            let platform = platform.unwrap();
-            let path = text(controls[4]);
-            let path = if path.is_empty() {
-                platform.defaults().1.into()
-            } else if platform == Platform::Windows {
-                remote::windows_path(&path)
-            } else {
-                path
-            };
-            let mut p = Profile::new(
-                text(controls[0]).trim().into(),
-                text(controls[1]).trim().into(),
-                port,
-                text(controls[3]).trim().into(),
-                path,
-                if checked(hwnd, USE_KEY) {
-                    Login::Key(text(controls[6]).trim().into())
-                } else {
-                    Login::Password(Zeroizing::new(text(controls[5])))
-                },
-                previous,
-            )?;
-            p.platform = platform;
+        &|hwnd, controls, connection| {
+            let p = connection.unwrap().read(hwnd, controls)?;
             result.replace(Some(p));
             Ok(())
         },
     );
     result.into_inner()
+}
+
+impl Connection<'_> {
+    unsafe fn read(&self, hwnd: HWND, controls: &[HWND]) -> io::Result<Profile> {
+        let port = text(controls[2]).trim().parse().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "端口必须介于 1 和 65535 之间。",
+            )
+        })?;
+        let platform = self.platform;
+        let path = text(controls[4]);
+        let path = if path.is_empty() {
+            platform.defaults().1.into()
+        } else if platform == Platform::Windows {
+            remote::windows_path(&path)
+        } else {
+            path
+        };
+        let mut p = Profile::new(
+            text(controls[0]).trim().into(),
+            text(controls[1]).trim().into(),
+            port,
+            text(controls[3]).trim().into(),
+            path,
+            if checked(hwnd, USE_KEY) {
+                Login::Key(text(controls[6]).trim().into())
+            } else {
+                Login::Password(Zeroizing::new(text(controls[5])))
+            },
+            self.previous,
+        )?;
+        p.platform = platform;
+        Ok(p)
+    }
+
+    unsafe fn status(&mut self, hwnd: HWND, message: &str, color: u32) {
+        let status = GetDlgItem(hwnd, STATUS);
+        SetWindowLongPtrW(status, GWLP_USERDATA, color as isize);
+        label(status, message);
+        ShowWindow(
+            GetDlgItem(hwnd, DETAILS as i32),
+            if self.failure.is_some() {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+
+    unsafe fn reset(&mut self, hwnd: HWND) {
+        self.pending = None;
+        self.failure = None;
+        KillTimer(hwnd, TEST);
+        EnableWindow(GetDlgItem(hwnd, TEST as i32), 1);
+        self.status(hwnd, "", MUTED);
+    }
+
+    unsafe fn test(&mut self, hwnd: HWND, controls: &[HWND]) -> io::Result<()> {
+        let profile = self.read(hwnd, controls)?;
+        let base = self.base.to_owned();
+        let (tx, rx) = mpsc::channel();
+        // No window handles cross threads. Editing or closing drops the receiver.
+        thread::Builder::new().spawn(move || {
+            let _ = tx.send(remote::probe(&profile, &base).map_err(|e| e.to_string()));
+        })?;
+        self.pending = Some(rx);
+        self.failure = None;
+        EnableWindow(GetDlgItem(hwnd, TEST as i32), 0);
+        self.status(hwnd, "正在测试 SSH 登录和远程路径…", MUTED);
+        SetTimer(hwnd, TEST, 100, None);
+        Ok(())
+    }
+
+    unsafe fn poll(&mut self, hwnd: HWND) {
+        let Some(rx) = &self.pending else { return };
+        let result = match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("测试已中断。".to_string()),
+            Ok(result) => result,
+        };
+        self.reset(hwnd);
+        match result {
+            Ok(()) => self.status(
+                hwnd,
+                "测试成功，已登录并打开远程目录。",
+                STATUS_TEXT_SUCCESS,
+            ),
+            Err(e) => {
+                self.failure = Some(e);
+                self.status(hwnd, "测试失败，仍可保存此连接。", FAILURE);
+            }
+        }
+    }
 }
 
 pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
@@ -196,7 +274,7 @@ unsafe fn form(
     let width = s(510);
     let height = s(112
         + i32::from(conflict.is_some()) * 74
-        + 42 * (form.fields.len() as i32 + i32::from(form.connection.is_some())));
+        + 42 * (form.fields.len() as i32 + 2 * i32::from(form.connection.is_some())));
     let mut owner_rect = RECT::default();
     GetWindowRect(owner, &mut owner_rect);
     let hwnd = CreateWindowExW(
@@ -395,8 +473,17 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     form.edits.push(edit);
                     y += 42;
                 }
+                if form.connection.is_some() {
+                    let status = child(hwnd, "STATIC", "", WS_VISIBLE | 0x0200, 0, STATUS as u16);
+                    set_font(status, form.font);
+                    MoveWindow(status, s(18), s(y), s(365), s(30), 0);
+                    let details = child(hwnd, "BUTTON", "详情", WS_TABSTOP, 0, DETAILS as u16);
+                    set_font(details, form.font);
+                    MoveWindow(details, s(406), s(y), s(64), s(30), 0);
+                    y += 42;
+                }
                 let y = s(y + 6);
-                let buttons = if let Some((_, overwrite)) = form.conflict {
+                let mut buttons = if let Some((_, overwrite)) = form.conflict {
                     let mut buttons = vec![
                         (ACCEPT, 274, "另存为", BS_OWNERDRAW),
                         (CANCEL, 378, "保留本地", BS_OWNERDRAW),
@@ -411,6 +498,9 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         (CANCEL, 378, "取消", BS_PUSHBUTTON),
                     ]
                 };
+                if form.connection.is_some() {
+                    buttons.insert(0, (TEST, 18, "连通测试", BS_PUSHBUTTON));
+                }
                 for (id, x, title, style) in buttons {
                     let button = child(
                         hwnd,
@@ -437,8 +527,36 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
-            WM_COMMAND if wp == USE_KEY => {
-                update_login(hwnd);
+            WM_COMMAND if wp == TEST => {
+                if let Some(connection) = &mut (*data).connection
+                    && connection.pending.is_none()
+                    && let Err(e) = connection.test(hwnd, &(*data).edits)
+                {
+                    error(hwnd, &e.to_string());
+                }
+                return 0;
+            }
+            WM_COMMAND if wp == DETAILS => {
+                if let Some(message) = (*data).connection.as_ref().and_then(|c| c.failure.clone()) {
+                    error(hwnd, &message);
+                }
+                return 0;
+            }
+            WM_TIMER if wp == TEST => {
+                if let Some(connection) = &mut (*data).connection {
+                    connection.poll(hwnd);
+                }
+                return 0;
+            }
+            WM_COMMAND if wp >> 16 == EN_CHANGE as usize || wp == USE_KEY => {
+                if let Some(connection) = &mut (*data).connection
+                    && !GetDlgItem(hwnd, STATUS).is_null()
+                {
+                    connection.reset(hwnd);
+                }
+                if wp == USE_KEY {
+                    update_login(hwnd);
+                }
                 return 0;
             }
             WM_COMMAND if wp == BROWSE_KEY => {
@@ -455,6 +573,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     Platform::Linux
                 };
                 if let Some(connection) = &mut form.connection {
+                    connection.reset(hwnd);
                     let previous = std::mem::replace(&mut connection.platform, platform);
                     let (old_user, old_path) = previous.defaults();
                     let (user, path) = platform.defaults();
@@ -468,11 +587,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             WM_COMMAND if wp & 0xffff == ACCEPT => {
-                match ((*data).validate)(
-                    hwnd,
-                    &(*data).edits,
-                    (*data).connection.as_ref().map(|c| c.platform),
-                ) {
+                match ((*data).validate)(hwnd, &(*data).edits, (*data).connection.as_ref()) {
                     Ok(()) => {
                         (*data).choice = ACCEPT;
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -502,7 +617,12 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 1;
             }
             WM_CTLCOLORSTATIC => {
-                SetTextColor(wp as HDC, MUTED);
+                let color = if GetDlgCtrlID(lp as HWND) == STATUS {
+                    GetWindowLongPtrW(lp as HWND, GWLP_USERDATA) as u32
+                } else {
+                    MUTED
+                };
+                SetTextColor(wp as HDC, color);
                 SetBkColor(wp as HDC, CANVAS);
                 return (*data).brush as isize;
             }

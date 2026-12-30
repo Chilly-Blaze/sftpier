@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','new-key','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','new-key','probe-ok','probe-fail','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -44,6 +44,8 @@ public static class Capture {
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
     [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)]
     public static extern IntPtr ReadText(IntPtr h, uint m, UIntPtr w, StringBuilder text);
+    [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)]
+    public static extern IntPtr SetText(IntPtr h, uint m, UIntPtr w, string text);
     public static IntPtr Find(uint pid, string cls) {
         IntPtr found = IntPtr.Zero;
         EnumWindows((h, state) => {
@@ -111,9 +113,23 @@ try {
             Start-Sleep -Milliseconds 20
         }
     }
-    if ($View -in 'new','new-windows','new-key') {
+    if ($View -in 'new','new-windows','new-key','probe-ok','probe-fail') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]103, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+        if ($View.StartsWith('probe-')) {
+            if (!$FixturePort) { throw 'Missing fixture port' }
+            $password = if ($View -eq 'probe-ok') { 'loopback-fixture' } else { 'invalid' }
+            $values = @('本地测试','127.0.0.1',$FixturePort,'fixture','/',$password)
+            for ($i=0; $i -lt $values.Count; $i++) {
+                [void][Capture]::SetText([Capture]::GetDlgItem($handle, (100+$i)), 12, [UIntPtr]::Zero, $values[$i])
+            }
+            [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 7), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+            $expected = if ($View -eq 'probe-ok') { '测试成功' } else { '测试失败' }
+            for ($i=0; $i -lt 150 -and ![Capture]::Tree($handle).Contains($expected); $i++) {
+                Start-Sleep -Milliseconds 100
+            }
+            if (![Capture]::Tree($handle).Contains($expected)) { throw [Capture]::Tree($handle) }
+        }
         if ($View -eq 'new-key') {
             [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 5), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
         }
@@ -234,6 +250,17 @@ try {
             Get-Item -LiteralPath "$name.png"
         } finally { $image.Dispose() }
     } finally { $graphics.Dispose(); $full.Dispose() }
+    if ($View.StartsWith('probe-')) {
+        $base = Join-Path $root ".work/verify-ui-0-$($process.Id)"
+        if (Test-Path "$base/known-hosts.json") { throw 'Probe wrote a pin' }
+        [void][Capture]::PostMessage($handle, 0x111, [UIntPtr]1, [IntPtr]::Zero)
+        for ($i=0; $i -lt 40 -and !(Test-Path "$base/connections.json"); $i++) {
+            Start-Sleep -Milliseconds 100
+        }
+        $saved = Get-Content "$base/connections.json" -Raw | ConvertFrom-Json
+        if ($saved.profiles[0].name -ne '本地测试') { throw 'Save after test failed' }
+        'Saved verified'
+    }
     if ($View -eq 'transfers') {
         $progress = [Capture]::GetDlgItem($main, 134)
         if (![Capture]::IsWindowVisible($progress)) { throw 'Missing transfer progress' }

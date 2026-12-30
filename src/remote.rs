@@ -96,13 +96,30 @@ pub struct Remote {
     events: Option<Sender<Event>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HostPolicy {
+    Remember,
+    RequireKnown,
+    Probe,
+}
+
+/// Check the actual SFTP service without saving a profile or a first-use pin.
+pub fn probe(profile: &Profile, base: &Path) -> Result<()> {
+    let remote = Remote::open(profile, base, HostPolicy::Probe)?;
+    remote
+        .sftp
+        .opendir(Path::new(&profile.path))
+        .map_err(|e| failure(format!("无法打开远程路径：{e}")))?;
+    Ok(())
+}
+
 impl Remote {
     pub(crate) fn connect(profile: &Profile, base: &Path) -> Result<Self> {
-        Self::open(profile, base, true)
+        Self::open(profile, base, HostPolicy::Remember)
     }
 
-    fn open(profile: &Profile, base: &Path, remember: bool) -> Result<Self> {
-        let session = authenticated_session(profile, base, 12_000, remember)?;
+    fn open(profile: &Profile, base: &Path, policy: HostPolicy) -> Result<Self> {
+        let session = authenticated_session(profile, base, 12_000, policy)?;
         session.set_keepalive(true, HEARTBEAT.as_secs() as u32);
         let sftp = session
             .sftp()
@@ -143,7 +160,7 @@ impl Remote {
 
     fn reconnect(&mut self) -> Result<()> {
         self.interrupt();
-        let mut next = Self::open(&self.profile, &self.base, false)?;
+        let mut next = Self::open(&self.profile, &self.base, HostPolicy::RequireKnown)?;
         next.platform = self.platform;
         next.events = self.events.take();
         *self = next;
@@ -529,10 +546,10 @@ pub(crate) fn authenticated_session(
     profile: &Profile,
     base: &Path,
     timeout_ms: u32,
-    remember_host: bool,
+    policy: HostPolicy,
 ) -> Result<Session> {
     let stream = dial(profile)?;
-    authenticate(stream, profile, base, timeout_ms, remember_host)
+    authenticate(stream, profile, base, timeout_ms, policy)
 }
 
 pub(crate) fn authenticate(
@@ -540,7 +557,7 @@ pub(crate) fn authenticate(
     profile: &Profile,
     base: &Path,
     timeout_ms: u32,
-    remember_host: bool,
+    policy: HostPolicy,
 ) -> Result<Session> {
     let mut session = Session::new()?;
     session.set_tcp_stream(stream);
@@ -548,7 +565,7 @@ pub(crate) fn authenticate(
     session
         .handshake()
         .map_err(|e| failure(format!("SSH 握手失败：{e}")))?;
-    verify_host(&session, profile, base, remember_host)?;
+    verify_host(&session, profile, base, policy)?;
     if let Some(key) = &profile.key_file {
         authenticate_key(&session, &profile.user, key)?;
         return Ok(session);
@@ -632,7 +649,12 @@ pub(crate) fn dial(profile: &Profile) -> Result<TcpStream> {
     ))
 }
 
-fn verify_host(session: &Session, profile: &Profile, base: &Path, remember: bool) -> Result<()> {
+fn verify_host(
+    session: &Session,
+    profile: &Profile,
+    base: &Path,
+    policy: HostPolicy,
+) -> Result<()> {
     let hash = session
         .host_key_hash(HashType::Sha256)
         .ok_or_else(|| failure("服务器未提供可校验的主机密钥。"))?;
@@ -650,7 +672,8 @@ fn verify_host(session: &Session, profile: &Profile, base: &Path, remember: bool
             "服务器主机密钥已变更。连接已中止。\n{endpoint}\n已保存 {expected}\n当前 {fingerprint}"
         ))),
         Some(_) => Ok(()),
-        None if remember => {
+        None if matches!(policy, HostPolicy::Probe) => Ok(()),
+        None if matches!(policy, HostPolicy::Remember) => {
             hosts.insert(endpoint, fingerprint);
             atomic_json(&path, &hosts)?;
             Ok(())
@@ -963,6 +986,16 @@ mod tests {
             crate::config::Login::Key(std::env::var("SFTPIER_FIXTURE_KEY")?.into()),
             None,
         )?;
+        probe(&profile, &base)?;
+        assert!(!base.join("known-hosts.json").exists());
+        profile.path = "/missing-directory".into();
+        assert!(
+            probe(&profile, &base)
+                .unwrap_err()
+                .to_string()
+                .contains("远程路径")
+        );
+        profile.path = "/".into();
         let mut remote = Remote::connect(&profile, &base)?;
         remote.interrupt();
         remote.ensure_connected()?;
@@ -1235,6 +1268,12 @@ mod tests {
                 .to_string()
                 .contains("认证失败")
         );
+        assert!(
+            probe(&invalid, &path)
+                .unwrap_err()
+                .to_string()
+                .contains("认证失败")
+        );
         let known = path.join("known-hosts.json");
         let original = fs::read_to_string(&known).unwrap();
         assert!(original.contains("SHA256:"));
@@ -1247,6 +1286,12 @@ mod tests {
             Remote::connect(&profile, &path)
                 .err()
                 .unwrap()
+                .to_string()
+                .contains("已变更")
+        );
+        assert!(
+            probe(&profile, &path)
+                .unwrap_err()
                 .to_string()
                 .contains("已变更")
         );
