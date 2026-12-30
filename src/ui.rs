@@ -12,7 +12,7 @@ use crate::{
     drop_target,
     transfer::{Progress, Stop, Transfer},
 };
-use std::{cell::RefCell, path::PathBuf};
+use std::cell::RefCell;
 use std::{io, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -1012,7 +1012,7 @@ impl App {
                 source: dir.path.clone(),
             })
         } else {
-            choose_upload(hwnd).map(|path| Transfer::Upload {
+            choose_file(hwnd, "选择要上传的文件").map(|path| Transfer::Upload {
                 paths: vec![path],
                 target: dir.path.clone(),
             })
@@ -1574,27 +1574,6 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
             Err(e) => app.status(&format!("拖出失败：{e}"), FAILURE),
         }
     }
-}
-
-unsafe fn choose_upload(hwnd: HWND) -> Option<PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let mut path = vec![0; 32768];
-    let title = wide("选择要上传的文件");
-    let mut picker = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFile: path.as_mut_ptr(),
-        nMaxFile: path.len() as u32,
-        lpstrTitle: title.as_ptr(),
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
-        ..Default::default()
-    };
-    if GetOpenFileNameW(&mut picker) == 0 {
-        return None;
-    }
-    let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
-    Some(PathBuf::from(OsString::from_wide(&path[..end])))
 }
 
 fn bytes(size: u64) -> String {

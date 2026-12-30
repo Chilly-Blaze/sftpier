@@ -50,6 +50,9 @@ pub struct Profile {
     pub path: String,
     #[serde(default)]
     pub platform: Platform,
+    /// An empty path means agent/default identity. None keeps legacy password login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<PathBuf>,
     secret: Vec<u8>,
     #[serde(flatten)]
     extra: Extensions,
@@ -63,6 +66,17 @@ fn default_path() -> String {
     ".".into()
 }
 
+pub enum Login {
+    Password(Zeroizing<String>),
+    Key(PathBuf),
+}
+
+impl From<Zeroizing<String>> for Login {
+    fn from(password: Zeroizing<String>) -> Self {
+        Self::Password(password)
+    }
+}
+
 impl Profile {
     pub fn new(
         name: String,
@@ -70,7 +84,7 @@ impl Profile {
         port: u16,
         user: String,
         path: String,
-        password: Zeroizing<String>,
+        login: impl Into<Login>,
         previous: Option<&Self>,
     ) -> io::Result<Self> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
@@ -80,12 +94,15 @@ impl Profile {
         if host.contains(char::is_whitespace) || host.contains(['/', '\\', '\0']) {
             return Err(invalid("主机应为主机名或 IP 地址。"));
         }
-        let secret = if password.is_empty() {
-            previous
-                .map(|p| p.secret.clone())
-                .ok_or_else(|| invalid("请输入 SSH 密码。"))?
-        } else {
-            protect(password.as_bytes())?
+        let (key_file, secret) = match login.into() {
+            Login::Key(path) => (Some(path), Vec::new()),
+            Login::Password(password) if password.is_empty() => {
+                let saved = previous
+                    .filter(|p| p.key_file.is_none() && !p.secret.is_empty())
+                    .ok_or_else(|| invalid("请输入 SSH 密码。"))?;
+                (None, saved.secret.clone())
+            }
+            Login::Password(password) => (None, protect(password.as_bytes())?),
         };
         let path = if path.is_empty() {
             default_path()
@@ -99,6 +116,7 @@ impl Profile {
             user,
             path,
             platform: previous.map_or_default(|profile| profile.platform),
+            key_file,
             secret,
             extra: previous.map_or_default(|profile| profile.extra.clone()),
         })
@@ -414,6 +432,30 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".work")
             .join(crate::editor::unique_id())
+    }
+
+    #[test]
+    fn key_mode_never_reuses_a_password() {
+        let make = |login: Login, old: Option<&Profile>| {
+            Profile::new(
+                "测试".into(),
+                "server".into(),
+                22,
+                "root".into(),
+                "/".into(),
+                login,
+                old,
+            )
+        };
+        let password = make(Login::Password(Zeroizing::new("secret".into())), None).unwrap();
+        for path in [PathBuf::new(), PathBuf::from(r"D:\用户\id_rsa")] {
+            let key = make(Login::Key(path.clone()), Some(&password)).unwrap();
+            let saved: Profile =
+                serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
+            assert_eq!(saved.key_file, Some(path));
+            assert!(saved.secret.is_empty());
+            assert!(make(Login::Password(Zeroizing::default()), Some(&saved)).is_err());
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::{
-    config::{Platform, Profile},
+    config::{Login, Platform, Profile},
     remote,
     win::*,
 };
@@ -10,7 +10,9 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     UI::{
-        Controls::{DRAWITEMSTRUCT, EM_EMPTYUNDOBUFFER, EM_SETLIMITTEXT, EM_SETSEL},
+        Controls::{
+            DRAWITEMSTRUCT, EM_EMPTYUNDOBUFFER, EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL,
+        },
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
     },
@@ -21,15 +23,23 @@ const ACCEPT: usize = 1;
 const CANCEL: usize = 2;
 const PLATFORM: usize = 3;
 const OVERWRITE: usize = 4;
+const USE_KEY: usize = 5;
+const BROWSE_KEY: usize = 6;
+const KEY_PATH: i32 = 106;
 const CLASS: &str = "SftPier.Form";
 
-type Validate<'a> = dyn Fn(&[HWND], Option<Platform>) -> io::Result<()> + 'a;
+struct Connection<'a> {
+    platform: Platform,
+    previous: Option<&'a Profile>,
+}
+
+type Validate<'a> = dyn Fn(HWND, &[HWND], Option<Platform>) -> io::Result<()> + 'a;
 
 struct Form<'a> {
     fields: Vec<(&'a str, String, bool)>,
     edits: Vec<HWND>,
     validate: &'a Validate<'a>,
-    platform: Option<Platform>,
+    connection: Option<Connection<'a>>,
     conflict: Option<(&'a str, bool)>,
     choice: usize,
     font: HFONT,
@@ -55,13 +65,21 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
         ("用户名", previous.map_or(user, |p| &p.user).into(), false),
         ("远程路径", previous.map_or(path, |p| &p.path).into(), false),
         (
-            if previous.is_some() {
+            if previous.is_some_and(|p| p.key_file.is_none()) {
                 "密码（留空保留）"
             } else {
                 "密码"
             },
             String::new(),
             true,
+        ),
+        (
+            "私钥文件",
+            previous
+                .and_then(|p| p.key_file.as_ref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            false,
         ),
     ];
     let result = std::cell::RefCell::new(None);
@@ -73,9 +91,9 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
             "新建连接"
         },
         fields,
-        Some(platform),
+        Some(Connection { platform, previous }),
         None,
-        &|controls, platform| {
+        &|hwnd, controls, platform| {
             let port = text(controls[2]).trim().parse().map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -97,7 +115,11 @@ pub unsafe fn profile(owner: HWND, previous: Option<&Profile>) -> Option<Profile
                 port,
                 text(controls[3]).trim().into(),
                 path,
-                Zeroizing::new(text(controls[5])),
+                if checked(hwnd, USE_KEY) {
+                    Login::Key(text(controls[6]).trim().into())
+                } else {
+                    Login::Password(Zeroizing::new(text(controls[5])))
+                },
                 previous,
             )?;
             p.platform = platform;
@@ -116,7 +138,7 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
         vec![("名称", value.to_owned(), false)],
         None,
         None,
-        &|controls, _| {
+        &|_, controls, _| {
             let name = text(controls[0]);
             crate::remote::require_leaf(&name)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -135,7 +157,7 @@ pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> remote::Comm
         vec![("另存名称", remote::copy_name(name, false, 1), false)],
         None,
         Some((name, overwrite)),
-        &|controls, _| {
+        &|_, controls, _| {
             let new_name = text(controls[0]);
             remote::require_leaf(&new_name).map_err(io::Error::other)?;
             if new_name == name {
@@ -156,7 +178,7 @@ unsafe fn form(
     owner: HWND,
     title: &str,
     fields: Vec<(&str, String, bool)>,
-    platform: Option<Platform>,
+    connection: Option<Connection<'_>>,
     conflict: Option<(&str, bool)>,
     validate: &Validate<'_>,
 ) -> usize {
@@ -164,7 +186,7 @@ unsafe fn form(
         fields,
         edits: Vec::new(),
         validate,
-        platform,
+        connection,
         conflict,
         choice: CANCEL,
         font: null_mut(),
@@ -174,7 +196,7 @@ unsafe fn form(
     let width = s(510);
     let height = s(112
         + i32::from(conflict.is_some()) * 74
-        + 42 * (form.fields.len() as i32 + i32::from(platform.is_some())));
+        + 42 * (form.fields.len() as i32 + i32::from(form.connection.is_some())));
     let mut owner_rect = RECT::default();
     GetWindowRect(owner, &mut owner_rect);
     let hwnd = CreateWindowExW(
@@ -244,6 +266,17 @@ unsafe fn form(
     form.choice
 }
 
+unsafe fn checked(hwnd: HWND, id: usize) -> bool {
+    SendMessageW(GetDlgItem(hwnd, id as i32), BM_GETCHECK, 0, 0) == 1
+}
+
+unsafe fn update_login(hwnd: HWND) {
+    let key = checked(hwnd, USE_KEY);
+    EnableWindow(GetDlgItem(hwnd, 105), (!key).into());
+    EnableWindow(GetDlgItem(hwnd, KEY_PATH), key.into());
+    EnableWindow(GetDlgItem(hwnd, BROWSE_KEY as i32), key.into());
+}
+
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let create = &*(lp as *const CREATESTRUCTW);
@@ -274,7 +307,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     }
                     y += 74;
                 }
-                if let Some(platform) = form.platform {
+                if let Some(platform) = form.connection.as_ref().map(|c| c.platform) {
                     let caption = child(hwnd, "STATIC", "主机系统", WS_VISIBLE | 0x0200, 0, 0);
                     set_font(caption, form.font);
                     MoveWindow(caption, s(18), s(y), s(138), s(30), 0);
@@ -317,7 +350,48 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     );
                     SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
                     set_font(edit, form.font);
-                    MoveWindow(edit, s(164), s(y), s(306), s(30), 0);
+                    let width = match i {
+                        5 => 166,
+                        6 => 232,
+                        _ => 306,
+                    };
+                    MoveWindow(edit, s(164), s(y), s(width), s(30), 0);
+                    if i == 5 {
+                        let check = child(
+                            hwnd,
+                            "BUTTON",
+                            "使用 SSH Key",
+                            WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                            0,
+                            USE_KEY as u16,
+                        );
+                        set_font(check, form.font);
+                        MoveWindow(check, s(344), s(y), s(126), s(30), 0);
+                        let key = form
+                            .connection
+                            .as_ref()
+                            .and_then(|c| c.previous)
+                            .is_some_and(|p| p.key_file.is_some());
+                        SendMessageW(check, BM_SETCHECK, key as usize, 0);
+                    } else if i == 6 {
+                        SendMessageW(
+                            edit,
+                            EM_SETCUEBANNER,
+                            1,
+                            wide("留空使用代理或默认密钥").as_ptr() as isize,
+                        );
+                        let browse = child(
+                            hwnd,
+                            "BUTTON",
+                            "浏览…",
+                            WS_VISIBLE | WS_TABSTOP,
+                            0,
+                            BROWSE_KEY as u16,
+                        );
+                        set_font(browse, form.font);
+                        MoveWindow(browse, s(406), s(y), s(64), s(30), 0);
+                        update_login(hwnd);
+                    }
                     form.edits.push(edit);
                     y += 42;
                 }
@@ -363,6 +437,16 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 return 0;
             }
+            WM_COMMAND if wp == USE_KEY => {
+                update_login(hwnd);
+                return 0;
+            }
+            WM_COMMAND if wp == BROWSE_KEY => {
+                if let Some(path) = choose_file(hwnd, "选择 SSH 私钥文件") {
+                    label(GetDlgItem(hwnd, KEY_PATH), &path.to_string_lossy());
+                }
+                return 0;
+            }
             WM_COMMAND if wp & 0xffff == PLATFORM && wp >> 16 == CBN_SELCHANGE as usize => {
                 let form = &mut *data;
                 let platform = if SendMessageW(lp as HWND, CB_GETCURSEL, 0, 0) == 1 {
@@ -370,7 +454,8 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 } else {
                     Platform::Linux
                 };
-                if let Some(previous) = form.platform.replace(platform) {
+                if let Some(connection) = &mut form.connection {
+                    let previous = std::mem::replace(&mut connection.platform, platform);
                     let (old_user, old_path) = previous.defaults();
                     let (user, path) = platform.defaults();
                     if text(form.edits[3]) == old_user {
@@ -383,7 +468,11 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0;
             }
             WM_COMMAND if wp & 0xffff == ACCEPT => {
-                match ((*data).validate)(&(*data).edits, (*data).platform) {
+                match ((*data).validate)(
+                    hwnd,
+                    &(*data).edits,
+                    (*data).connection.as_ref().map(|c| c.platform),
+                ) {
                     Ok(()) => {
                         (*data).choice = ACCEPT;
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);

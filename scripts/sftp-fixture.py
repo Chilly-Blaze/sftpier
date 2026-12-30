@@ -172,7 +172,12 @@ class Login(paramiko.ServerInterface):
         return True
 
     def get_allowed_auths(self, username):
-        return "password"
+        return "publickey,password"
+
+    def check_auth_publickey(self, username, key):
+        return (paramiko.AUTH_SUCCESSFUL
+                if username == "fixture" and key == self.options.client_key
+                else paramiko.AUTH_FAILED)
 
     def check_auth_password(self, username, password):
         return (paramiko.AUTH_SUCCESSFUL
@@ -305,6 +310,8 @@ def main():
     (root / "settings.json").write_text('{"test": true}\n', encoding="utf-8")
     (root / "report.csv").write_text("item,amount\nOne,1\n", encoding="utf-8")
     (root / "archive.bin").write_bytes(bytes(range(256)) * 64)
+    options.client_key = paramiko.RSAKey.generate(2048)
+    options.client_key.write_private_key_file(str(options.base / "fixture.pem"))
     key = paramiko.RSAKey.generate(2048)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

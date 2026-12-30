@@ -549,6 +549,10 @@ pub(crate) fn authenticate(
         .handshake()
         .map_err(|e| failure(format!("SSH 握手失败：{e}")))?;
     verify_host(&session, profile, base, remember_host)?;
+    if let Some(key) = &profile.key_file {
+        authenticate_key(&session, &profile.user, key)?;
+        return Ok(session);
+    }
     let password = profile
         .password()
         .map_err(|e| failure(format!("无法解密保存的密码：{e}")))?;
@@ -556,6 +560,40 @@ pub(crate) fn authenticate(
         .userauth_password(&profile.user, &password)
         .map_err(|e| failure(format!("SSH 认证失败，请编辑连接后重试。{e}")))?;
     Ok(session)
+}
+
+fn authenticate_key(session: &Session, user: &str, key: &Path) -> Result<()> {
+    if !key.as_os_str().is_empty() {
+        if !key.is_file() {
+            return Err(failure(format!("找不到 SSH 私钥文件：{}", key.display())));
+        }
+        return session
+            .userauth_pubkey_file(user, None, key, None)
+            .map_err(|e| {
+                failure(format!(
+                    "SSH 私钥认证失败，请检查 RSA PEM 文件或使用 SSH 代理。{e}"
+                ))
+            });
+    }
+    if let Ok(mut agent) = session.agent()
+        && agent.connect().is_ok()
+        && agent.list_identities().is_ok()
+        && let Ok(keys) = agent.identities()
+        && keys
+            .iter()
+            .any(|identity| agent.userauth(user, identity).is_ok())
+    {
+        return Ok(());
+    }
+    if let Some(home) = std::env::home_dir() {
+        let key = home.join(".ssh").join("id_rsa");
+        if key.is_file() {
+            return authenticate_key(session, user, &key);
+        }
+    }
+    Err(failure(
+        "SSH 密钥认证失败。请将密钥加载到 SSH 代理，或选择 RSA PEM 私钥文件。",
+    ))
 }
 
 pub(crate) fn dial(profile: &Profile) -> Result<TcpStream> {
@@ -907,6 +945,32 @@ mod tests {
         for name in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
             assert!(!valid_leaf(name));
         }
+    }
+
+    #[test]
+    #[ignore = "requires project-local loopback SFTP fixture"]
+    fn key_login_and_reconnect() -> Result<()> {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(crate::editor::unique_id());
+        fs::create_dir(&base)?;
+        let mut profile = Profile::new(
+            "密钥".into(),
+            "127.0.0.1".into(),
+            std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
+            "fixture".into(),
+            "/".into(),
+            crate::config::Login::Key(std::env::var("SFTPIER_FIXTURE_KEY")?.into()),
+            None,
+        )?;
+        let mut remote = Remote::connect(&profile, &base)?;
+        remote.interrupt();
+        remote.ensure_connected()?;
+        assert_eq!(remote.browse("/")?.path, "/");
+        profile.key_file = Some(base.join("missing.pem"));
+        assert!(Remote::connect(&profile, &base).is_err());
+        fs::remove_dir_all(base)?;
+        Ok(())
     }
 
     #[test]

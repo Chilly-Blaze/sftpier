@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','new-key','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -111,9 +111,12 @@ try {
             Start-Sleep -Milliseconds 20
         }
     }
-    if ($View -in 'new','new-windows') {
+    if ($View -in 'new','new-windows','new-key') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]103, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+        if ($View -eq 'new-key') {
+            [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 5), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+        }
         if ($View -eq 'new-windows') {
             $system = [Capture]::GetDlgItem($handle, 3)
             [void][Capture]::SendMessage($system, 0x14e, [UIntPtr]1, [IntPtr]::Zero)
