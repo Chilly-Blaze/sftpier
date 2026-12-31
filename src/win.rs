@@ -50,6 +50,16 @@ pub fn error(owner: HWND, message: &str) {
     }
 }
 
+/// Destructive or disruptive actions always default to the negative answer.
+pub unsafe fn confirm(owner: HWND, title: &str, message: &str, icon: u32) -> bool {
+    MessageBoxW(
+        owner,
+        wide(message).as_ptr(),
+        wide(title).as_ptr(),
+        MB_YESNO | icon | MB_DEFBUTTON2,
+    ) == IDYES
+}
+
 pub unsafe fn child(parent: HWND, class: &str, label: &str, style: u32, ex: u32, id: u16) -> HWND {
     let hwnd = CreateWindowExW(
         ex,

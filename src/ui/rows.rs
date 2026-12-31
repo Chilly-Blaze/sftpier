@@ -1,0 +1,142 @@
+//! A visible row always maps to the original model index. The same guard
+//! rebuilds both lists and restores redraw on every exit path.
+use crate::win::{BLUSH, CANVAS, PANEL, animations, blend, invalidate, row};
+use std::time::Instant;
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    UI::{Controls::*, WindowsAndMessaging::*},
+};
+
+#[derive(Default)]
+pub(super) struct Rows {
+    visible: Vec<usize>,
+    hovered: Option<(usize, Instant)>,
+    pulse: Option<(usize, Instant)>,
+}
+
+impl Rows {
+    pub(super) fn index(&self, row: usize) -> Option<usize> {
+        self.visible.get(row).copied()
+    }
+
+    pub(super) fn find(&self, index: usize) -> Option<usize> {
+        self.visible.iter().position(|&item| item == index)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.visible.len()
+    }
+
+    pub(super) unsafe fn replace(&mut self, list: HWND) -> Update<'_> {
+        self.visible.clear();
+        self.pulse = None;
+        self.hovered = None;
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+        Update {
+            list,
+            visible: &mut self.visible,
+        }
+    }
+
+    pub(super) unsafe fn highlight(&mut self, list: HWND, index: usize) {
+        if let Some(row) = self.find(index) {
+            SendMessageW(list, LVM_ENSUREVISIBLE, row, 0);
+            self.pulse = animations().then(|| (row, Instant::now()));
+            invalidate(list);
+        }
+    }
+
+    pub(super) unsafe fn tick(&mut self, list: HWND) {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point);
+        let row = if WindowFromPoint(point) == list {
+            hit_row(list, point)
+        } else {
+            None
+        };
+        let changed = row != self.hovered.map(|(index, _)| index);
+        if changed {
+            self.hovered = row.map(|i| (i, Instant::now()));
+        }
+        let pulsing = self.pulse.is_some();
+        if self
+            .pulse
+            .is_some_and(|(_, at)| at.elapsed().as_millis() >= 200)
+        {
+            self.pulse = None;
+        }
+        if changed
+            || pulsing
+            || self
+                .hovered
+                .is_some_and(|(_, at)| at.elapsed().as_millis() < 180)
+        {
+            invalidate(list);
+        }
+    }
+
+    pub(super) unsafe fn background(&self, row: usize) -> u32 {
+        let mut background = if row.is_multiple_of(2) { PANEL } else { CANVAS };
+        if let Some((_, start)) = self.pulse.filter(|(i, _)| *i == row) {
+            background = blend(
+                background,
+                BLUSH,
+                1.0 - (start.elapsed().as_secs_f32() / 0.2).min(1.0),
+            );
+        }
+        if let Some((_, start)) = self.hovered.filter(|(i, _)| *i == row) {
+            let amount = if animations() {
+                (start.elapsed().as_secs_f32() / 0.16).min(1.0)
+            } else {
+                1.0
+            };
+            background = blend(background, BLUSH, amount);
+        }
+        background
+    }
+}
+
+pub(super) struct Update<'a> {
+    list: HWND,
+    visible: &'a mut Vec<usize>,
+}
+
+impl Update<'_> {
+    pub(super) unsafe fn push(&mut self, index: usize, cells: &[&str]) {
+        row(self.list, self.visible.len(), cells);
+        self.visible.push(index);
+    }
+}
+
+impl Drop for Update<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            SendMessageW(self.list, WM_SETREDRAW, 1, 0);
+            invalidate(self.list);
+        }
+    }
+}
+
+pub(super) unsafe fn hit_row(list: HWND, point: POINT) -> Option<usize> {
+    let mut hit = LVHITTESTINFO {
+        pt: point,
+        ..Default::default()
+    };
+    ScreenToClient(list, &mut hit.pt);
+    let index = SendMessageW(list, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
+    usize::try_from(index).ok()
+}
+
+#[test]
+fn filtered_rows_and_highlights_use_the_same_index_mapping() {
+    let rows = Rows {
+        visible: vec![1, 4, 7],
+        ..Default::default()
+    };
+    assert_eq!(rows.index(1), Some(4));
+    assert_eq!(rows.find(4), Some(1));
+    assert_eq!(rows.find(0), None);
+    assert_eq!(rows.index(3), None);
+}

@@ -48,6 +48,7 @@ struct Expansion {
 }
 
 pub(crate) struct Dock {
+    return_focus: HWND,
     open: HWND,
     view: HWND,
     connected: bool,
@@ -59,8 +60,9 @@ pub(crate) struct Dock {
 }
 
 impl Dock {
-    pub unsafe fn new(parent: HWND) -> Self {
+    pub unsafe fn new(parent: HWND, return_focus: HWND) -> Self {
         Self {
+            return_focus,
             open: child(
                 parent,
                 "BUTTON",
@@ -105,7 +107,7 @@ impl Dock {
             ShowWindow(self.view, SW_HIDE);
             self.collapse(hwnd);
             ShowWindow(self.open, SW_SHOWNA);
-            SetFocus(GetDlgItem(hwnd, crate::ui::LIST as i32));
+            SetFocus(self.return_focus);
             return;
         }
         if self.view.is_null() {

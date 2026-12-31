@@ -3,6 +3,7 @@
 mod archive;
 mod cleanup;
 mod copy;
+mod failure;
 mod local;
 mod peer;
 mod plan;
@@ -12,10 +13,11 @@ mod tests;
 mod upload;
 
 pub(crate) use crate::remote::control::Stop;
+pub(crate) use failure::{FailureKind, classify};
 pub(crate) use local::remove_staging;
 pub(crate) use progress::{Phase, Progress, Route};
 
-use crate::remote::{Entry, Remote, Result, failure};
+use crate::remote::{Entry, Remote, Result};
 use plan::Plan;
 use progress::Reporter;
 use std::{
@@ -94,11 +96,7 @@ pub fn run(
     if stop.forced() {
         remote.interrupt();
         if let Err(error) = result {
-            return Err(if error.to_string().contains("已取消") {
-                error
-            } else {
-                failure(format!("传输已取消。\n{error}"))
-            });
+            return Err(failure::forced(error));
         }
     }
     result

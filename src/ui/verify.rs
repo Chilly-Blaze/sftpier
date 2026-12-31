@@ -63,7 +63,7 @@ impl Startup {
 impl App {
     pub(super) unsafe fn verify_ready(&mut self, hwnd: HWND, view: &str) {
         match view {
-            "edit" => self.open_file(hwnd, "SftPier-verify-edit.txt"),
+            "edit" | "edit-isolated" => self.open_file(hwnd, "SftPier-verify-edit.txt"),
             "transfers" => {
                 if let Some(entry) = self
                     .directory

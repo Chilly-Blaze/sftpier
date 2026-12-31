@@ -18,14 +18,18 @@ use std::{
 const EDIT_INTERVAL: Duration = Duration::from_millis(350);
 
 pub enum Command {
+    Request(Request),
+    FinishEdit,
+    ResolveEdit(Option<String>),
+    KeepEdit,
+}
+
+pub enum Request {
     Browse(String),
     Open {
         directory: String,
         name: String,
     },
-    FinishEdit,
-    ResolveEdit(Option<String>),
-    KeepEdit,
     Mutate {
         directory: String,
         action: Mutation,
@@ -37,15 +41,12 @@ pub enum Command {
     },
 }
 
+/// Only Completed releases the foreground request. Notifications (including
+/// edit results) can arrive while the window is waiting for a different job.
 pub enum Event {
-    Ready(Directory, Monitor),
+    Completed(Completion),
+    Edit(EditEvent),
     Connection(bool),
-    Browsed(Directory),
-    Changed {
-        directory: Directory,
-        name: String,
-        action: &'static str,
-    },
     Progress(Progress),
     Deleting(String),
     UploadConflict {
@@ -54,17 +55,31 @@ pub enum Event {
         directory: bool,
         reply: Sender<CollisionChoice>,
     },
+}
+
+pub enum EditEvent {
+    Saved(String),
+    Finished(String),
+    Failed(String),
+    Conflict(String, bool),
+    Kept(String),
+}
+
+pub enum Completion {
+    Ready(Directory, Monitor),
+    Browsed(Directory),
+    Changed {
+        directory: Directory,
+        name: String,
+        action: &'static str,
+    },
     OpenCancelled,
     EditOpened(String),
-    EditSaved(String),
-    EditFinished(String),
-    EditFailed(String),
-    EditConflict(String, bool),
-    EditKept(String),
     Transferred {
         count: usize,
         directory: Option<Directory>,
     },
+    TransferFailed(transfer::FailureKind, String),
     MutationFailed {
         directory: Option<Directory>,
         message: String,
@@ -90,7 +105,7 @@ impl Worker {
         thread::spawn(move || match Session::open(profile, base, &outbox) {
             Ok(session) => session.serve(inbox),
             Err(e) => {
-                let _ = outbox.send(Event::Failed(e.to_string()));
+                let _ = outbox.send(Event::Completed(Completion::Failed(e.to_string())));
             }
         });
         worker
@@ -120,7 +135,7 @@ impl<'a> Session<'a> {
         });
         let monitor = Monitor::start(profile, base.clone(), directory.platform);
         outbox
-            .send(Event::Ready(directory, monitor))
+            .send(Event::Completed(Completion::Ready(directory, monitor)))
             .map_err(|_| failure("窗口已关闭。"))?;
         Ok(Self {
             remote,
@@ -141,7 +156,7 @@ impl<'a> Session<'a> {
             if self.editing.is_some() && last_poll.elapsed() >= EDIT_INTERVAL {
                 last_poll = Instant::now();
                 if let Some(event) = self.poll_edit()
-                    && self.outbox.send(event).is_err()
+                    && self.outbox.send(Event::Edit(event)).is_err()
                 {
                     break;
                 }
@@ -163,59 +178,63 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn poll_edit(&mut self) -> Option<Event> {
+    fn poll_edit(&mut self) -> Option<EditEvent> {
         match self.editing.as_mut()?.poll(&mut self.remote) {
             Update::Waiting => None,
-            Update::Saved(name) => Some(Event::EditSaved(name)),
-            Update::Conflict(name, overwrite) => Some(Event::EditConflict(name, overwrite)),
-            Update::Failed(message) => Some(Event::EditFailed(message)),
+            Update::Saved(name) => Some(EditEvent::Saved(name)),
+            Update::Conflict(name, overwrite) => Some(EditEvent::Conflict(name, overwrite)),
+            Update::Failed(message) => Some(EditEvent::Failed(message)),
             Update::Finished(name) => {
                 self.editing = None;
-                Some(Event::EditFinished(name))
+                Some(EditEvent::Finished(name))
             }
         }
     }
 
     fn handle(&mut self, command: Command) -> Option<Event> {
-        // Transfers bind their cancellation socket before checking the session.
-        // Local editor commands must also work while the server is offline.
-        if matches!(
-            command,
-            Command::Browse(_) | Command::Open { .. } | Command::Mutate { .. }
-        ) && let Err(e) = self.remote.ensure_connected()
-        {
-            return Some(Event::Failed(format!("重新连接失败：{e}")));
+        // An editor can be closed or kept even while the server is offline.
+        match command {
+            Command::Request(request) => return Some(Event::Completed(self.execute(request))),
+            Command::ResolveEdit(name) => self.editing.as_mut()?.resolve(name),
+            Command::FinishEdit => self.editing.as_mut()?.finish(),
+            Command::KeepEdit => {
+                return Some(Event::Edit(EditEvent::Kept(
+                    self.editing.take()?.location(),
+                )));
+            }
         }
-        Some(match command {
-            Command::ResolveEdit(name) => {
-                self.editing.as_mut()?.resolve(name);
-                return None;
-            }
-            Command::FinishEdit => {
-                self.editing.as_mut()?.finish();
-                return None;
-            }
-            Command::KeepEdit => Event::EditKept(self.editing.take()?.location()),
-            Command::Open { directory, name } => {
+        None
+    }
+
+    fn execute(&mut self, request: Request) -> Completion {
+        // Transfers bind their cancellation socket before checking the session.
+        if !matches!(request, Request::Transfer { .. })
+            && let Err(e) = self.remote.ensure_connected()
+        {
+            return Completion::Failed(format!("重新连接失败：{e}"));
+        }
+        match request {
+            Request::Open { directory, name } => {
                 if self.editing.is_some() {
-                    return None;
+                    Completion::OpenCancelled
+                } else {
+                    self.open_file(&directory, name)
                 }
-                self.open_file(&directory, name)
             }
-            Command::Browse(path) => match self.remote.browse(&path) {
-                Ok(dir) => Event::Browsed(dir),
-                Err(e) => Event::Failed(format!("无法打开 {path}：{e}")),
+            Request::Browse(path) => match self.remote.browse(&path) {
+                Ok(dir) => Completion::Browsed(dir),
+                Err(e) => Completion::Failed(format!("无法打开 {path}：{e}")),
             },
-            Command::Mutate { directory, action } => self.mutate(&directory, action),
-            Command::Transfer {
+            Request::Mutate { directory, action } => self.mutate(&directory, action),
+            Request::Transfer {
                 current,
                 transfer,
                 stop,
             } => self.transfer(&current, transfer, &stop),
-        })
+        }
     }
 
-    fn open_file(&mut self, directory: &str, name: String) -> Event {
+    fn open_file(&mut self, directory: &str, name: String) -> Completion {
         match Editing::start(
             &self.remote,
             &self.base,
@@ -224,38 +243,38 @@ impl<'a> Session<'a> {
         ) {
             Ok(edit) => {
                 self.editing = Some(edit);
-                Event::EditOpened(name)
+                Completion::EditOpened(name)
             }
             Err(e)
                 if e.downcast_ref::<io::Error>()
                     .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
             {
-                Event::OpenCancelled
+                Completion::OpenCancelled
             }
-            Err(e) => Event::Failed(format!("打开失败：{e}")),
+            Err(e) => Completion::Failed(format!("打开失败：{e}")),
         }
     }
 
-    fn mutate(&mut self, directory: &str, action: Mutation) -> Event {
+    fn mutate(&mut self, directory: &str, action: Mutation) -> Completion {
         let deleting = matches!(action, Mutation::Delete(_));
         match self.remote.mutate(directory, action) {
             Ok((name, action)) => match self.remote.browse(directory) {
-                Ok(directory) => Event::Changed {
+                Ok(directory) => Completion::Changed {
                     directory,
                     name,
                     action,
                 },
-                Err(e) => Event::Failed(format!("{action} {name}，刷新失败：{e}")),
+                Err(e) => Completion::Failed(format!("{action} {name}，刷新失败：{e}")),
             },
-            Err(e) if deleting => Event::MutationFailed {
+            Err(e) if deleting => Completion::MutationFailed {
                 directory: self.remote.browse(directory).ok(),
                 message: format!("删除中断，部分项目可能已删除：{e}"),
             },
-            Err(e) => Event::Failed(format!("远程操作失败：{e}")),
+            Err(e) => Completion::Failed(format!("远程操作失败：{e}")),
         }
     }
 
-    fn transfer(&mut self, current: &str, transfer: Transfer, stop: &Stop) -> Event {
+    fn transfer(&mut self, current: &str, transfer: Transfer, stop: &Stop) -> Completion {
         let outbox = self.outbox;
         let result = transfer::run(
             &mut self.remote,
@@ -267,7 +286,7 @@ impl<'a> Session<'a> {
             &mut |collision| upload_conflict(outbox, collision, stop),
         );
         match result {
-            Ok(count) => Event::Transferred {
+            Ok(count) => Completion::Transferred {
                 count,
                 directory: if stop.cancelled() {
                     None
@@ -275,7 +294,9 @@ impl<'a> Session<'a> {
                     self.remote.browse(current).ok()
                 },
             },
-            Err(e) => Event::Failed(e.to_string()),
+            Err(e) => {
+                Completion::TransferFailed(transfer::classify(e.as_ref(), stop), e.to_string())
+            }
         }
     }
 }

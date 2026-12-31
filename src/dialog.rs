@@ -304,15 +304,6 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
     result.into_inner()
 }
 
-pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> crate::worker::Command {
-    use crate::transfer::CollisionChoice;
-    match collision(owner, name, overwrite, false, false) {
-        CollisionChoice::Rename(new_name) => crate::worker::Command::ResolveEdit(Some(new_name)),
-        CollisionChoice::Overwrite => crate::worker::Command::ResolveEdit(None),
-        CollisionChoice::Cancel => crate::worker::Command::KeepEdit,
-    }
-}
-
 pub unsafe fn collision(
     owner: HWND,
     name: &str,

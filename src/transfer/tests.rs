@@ -1,6 +1,6 @@
 mod files;
 use super::*;
-use crate::remote::join;
+use crate::remote::{failure, join};
 use crate::test_support::run;
 use std::{
     fs,

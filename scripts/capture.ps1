@@ -5,6 +5,7 @@ param(
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
+    [switch]$IsolatedEditor,
     [int]$Height = 660
 )
 $ErrorActionPreference = 'Stop'
@@ -63,7 +64,10 @@ public static class Capture {
         EnumWindows((h, state) => {
             if (!IsWindowVisible(h)) return true;
             var text = new StringBuilder(300); GetWindowText(h, text, 300);
-            if (!text.ToString().StartsWith(prefix) || !text.ToString().EndsWith(" - Notepad")) return true;
+            if (!text.ToString().StartsWith(prefix, StringComparison.Ordinal)) return true;
+            var cls = new StringBuilder(100);
+            GetClassName(h, cls, cls.Capacity);
+            if (cls.ToString() != "Notepad") return true;
             found = h; return false;
         }, IntPtr.Zero);
         return found;
@@ -124,7 +128,9 @@ $appArguments = @('--verify-ui')
 if ($View -in 'remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
-    if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
+    if ($View -in 'edit','conflict') {
+        $appArguments[2] = if ($IsolatedEditor) { 'edit-isolated' } else { 'edit' }
+    }
     if ($View -eq 'shared') { $appArguments[2] = 'remote' }
 }
 $process = Start-Process -FilePath $binary -WorkingDirectory $root -ArgumentList $appArguments -PassThru -WindowStyle Hidden
@@ -300,25 +306,37 @@ try {
         }
     }
     if ($View -in 'edit','conflict') {
-        $expected = 'SftPier-verify-edit [SftPier-'
-        for ($attempt=0; $attempt -lt 50; $attempt++) {
-            $editor = [Capture]::FindEditor($expected)
-            if ($editor -ne [IntPtr]::Zero -and [Capture]::Tree($main).Contains('正在监视保存')) { break }
-            Start-Sleep -Milliseconds 100
-        }
-        if (!$editor -or $editor -eq [IntPtr]::Zero -or ![Capture]::Tree($main).Contains('正在监视保存')) {
-            throw 'Windows did not open the fixture in Notepad with an active edit session'
-        }
-    }
-    if ($View -eq 'conflict') {
         $fixture = @(Get-ChildItem -Path "$root/.work/fixture-*/port" | Where-Object { (Get-Content $_.FullName) -eq $FixturePort })
         if ($fixture.Count -ne 1) { throw 'Expected one project-local fixture' }
         $remote = Get-Item -LiteralPath (Join-Path $fixture[0].DirectoryName 'remote/SftPier-verify-edit.txt')
         $originalTime = $remote.LastWriteTimeUtc
-        $remote.LastWriteTimeUtc = $originalTime.AddMinutes(-1)
         $work = Join-Path $root ".work/verify-ui-$FixturePort-$($process.Id)/edits"
+        for ($attempt=0; $attempt -lt 80; $attempt++) {
+            if ([Capture]::Tree($main).Contains('正在监视保存')) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (![Capture]::Tree($main).Contains('正在监视保存')) { throw 'Edit session not started' }
         $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit *.txt')
-        if ($file.Count -ne 1) { throw 'No isolated editor file' }
+        if ($file.Count -ne 1) { throw 'Isolated editor file was not found' }
+        if ($IsolatedEditor) {
+            # A shareable open handle models an editor that does not own a window.
+            # The application's normal watcher detects both the save and release.
+            $lease = [IO.File]::Open($file[0].FullName, 'Open', 'Read', 'ReadWrite')
+            Start-Sleep -Milliseconds 800
+        } else {
+            $expected = $file[0].BaseName
+            for ($attempt=0; $attempt -lt 50; $attempt++) {
+                $editor = [Capture]::FindEditor($expected)
+                if ($editor -ne [IntPtr]::Zero) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (!$editor -or $editor -eq [IntPtr]::Zero) {
+                throw 'Notepad did not open this file. Use -IsolatedEditor to test without changing file associations.'
+            }
+        }
+    }
+    if ($View -eq 'conflict') {
+        $remote.LastWriteTimeUtc = $originalTime.AddMinutes(-1)
         [IO.File]::WriteAllText($file[0].FullName, 'conflict acceptance test')
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
         Start-Sleep -Milliseconds 650
@@ -439,28 +457,37 @@ try {
         Remove-Item -LiteralPath $copy
     }
     if ($View -eq 'edit' -and $VerifyEdit) {
-        $work = Join-Path $root ".work/verify-ui-$FixturePort-$($process.Id)/edits"
-        $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit *.txt')
-        if ($file.Count -ne 1) { throw 'Isolated editor file was not found' }
-        [IO.File]::WriteAllText($file[0].FullName, 'saved by the acceptance test')
+        $before = [IO.File]::ReadAllBytes($remote.FullName)
+        $payload = "acceptance test $([Guid]::NewGuid().ToString('N'))"
+        [IO.File]::WriteAllText($file[0].FullName, $payload)
         for ($attempt=0; $attempt -lt 60 -and ![Capture]::Tree($main).Contains('已回传'); $attempt++) {
             Start-Sleep -Milliseconds 100
         }
         if (![Capture]::Tree($main).Contains('已回传')) { throw 'Edited content was not uploaded' }
-        [void][Capture]::PostMessage($editor, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
+        if ($lease) {
+            $lease.Dispose()
+            $lease = $null
+        } else {
+            [void][Capture]::PostMessage($editor, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
+        }
         for ($attempt=0; $attempt -lt 80; $attempt++) {
             if (!(Test-Path -LiteralPath $file[0].FullName) -and [Capture]::Tree($main).Contains('已清理')) { break }
             Start-Sleep -Milliseconds 100
         }
         if ((Test-Path -LiteralPath $file[0].FullName) -or ![Capture]::Tree($main).Contains('已清理')) {
-            throw 'The local edit copy was not removed after closing Notepad'
+            throw 'The local edit copy was not removed after closing the editor'
         }
-        'Default editor opened and closed, save uploaded, isolated file cleaned'
+        if ([IO.File]::ReadAllText($remote.FullName) -ne $payload) { throw 'Remote edit content differs' }
+        'Edit verified, save uploaded, isolated file cleaned'
     }
 } finally {
+    if ($lease) { $lease.Dispose() }
     if ($second -and !$second.HasExited) {
         if ($other) { [void][Capture]::PostMessage($other, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero) }
         if (!$second.WaitForExit(3000)) { $second.Kill() }
+    }
+    if ($null -ne $before -and [IO.File]::ReadAllText($remote.FullName) -eq $payload) {
+        [IO.File]::WriteAllBytes($remote.FullName, $before)
     }
     if ($originalTime) { $remote.LastWriteTimeUtc = $originalTime }
     if ($editor -and $editor -ne [IntPtr]::Zero -and [Capture]::IsWindowVisible($editor)) {

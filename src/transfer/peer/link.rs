@@ -47,7 +47,7 @@ impl<'a> Link<'a> {
             )
         } == 0
         {
-            return Err(io::Error::other("另一窗口已中止传输。"));
+            return Err(crate::transfer::failure::peer_closed());
         }
         Ok(n)
     }
@@ -98,7 +98,7 @@ impl Write for Link<'_> {
                 Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) => {
                     self.available()?;
                 }
-                Err(_) => return Err(io::Error::other("另一窗口已中止传输。")),
+                Err(_) => return Err(crate::transfer::failure::peer_closed()),
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -123,7 +123,7 @@ impl Read for Link<'_> {
                 return self
                     .pipe
                     .read(&mut buf[..len])
-                    .map_err(|_| io::Error::other("另一窗口已中止传输。"));
+                    .map_err(|_| crate::transfer::failure::peer_closed());
             }
             std::thread::sleep(Duration::from_millis(2));
         }

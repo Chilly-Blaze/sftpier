@@ -87,7 +87,7 @@ pub(super) fn destination(
             overwrite: before.is_some(),
             directory: meta.is_dir(),
         })? {
-            CollisionChoice::Cancel => return Err(failure("传输已取消。")),
+            CollisionChoice::Cancel => return Err(super::failure::cancelled()),
             CollisionChoice::Rename(next) => name = next,
             CollisionChoice::Overwrite => {
                 let before = before.ok_or_else(|| failure("只能覆盖普通文件。"))?;

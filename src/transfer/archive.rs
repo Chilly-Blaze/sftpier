@@ -84,7 +84,10 @@ pub(super) fn try_stream(
             if let Err(e) = received.as_ref().and(publish.as_ref())
                 && stage.try_exists().unwrap_or(true)
             {
-                return Err(failure(format!("{e}\n本地暂存目录：{}", stage.display())));
+                return Err(super::failure::leftovers(format!(
+                    "{e}\n本地暂存目录：{}",
+                    stage.display()
+                )));
             }
             publish?;
             received

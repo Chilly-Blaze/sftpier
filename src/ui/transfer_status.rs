@@ -1,5 +1,5 @@
 //! Render typed phases. File names and translated messages are never parsed.
-use super::bytes;
+use super::metrics::bytes;
 use crate::transfer::{Phase, Progress, Route};
 use std::borrow::Cow;
 

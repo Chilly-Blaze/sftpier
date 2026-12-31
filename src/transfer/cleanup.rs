@@ -78,7 +78,7 @@ impl Journal {
         let error = if left == 0 {
             error
         } else {
-            failure(format!(
+            super::failure::leftovers(format!(
                 "{error}\n有 {left} 个部分传输项目未能清理。{}",
                 first_left.map_or_else(String::new, |path| format!("远端路径示例：{path}"))
             ))
@@ -197,5 +197,5 @@ pub(super) fn leftover(
     stage: &str,
     why: &str,
 ) -> Box<dyn std::error::Error + Send + Sync> {
-    failure(format!("{cause}\n{why}。远端暂存可能保留：\n{stage}"))
+    super::failure::leftovers(format!("{cause}\n{why}。远端暂存可能保留：\n{stage}"))
 }

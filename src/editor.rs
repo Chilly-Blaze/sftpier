@@ -5,6 +5,12 @@ mod shell;
 #[cfg(test)]
 mod tests;
 mod watch;
+#[cfg(not(feature = "verify-ui"))]
+use shell::launch;
+#[cfg(feature = "verify-ui")]
+mod verify;
+#[cfg(feature = "verify-ui")]
+use verify::launch;
 
 use crate::{
     file_io::copy_hashed,
@@ -64,7 +70,7 @@ pub enum Update {
 
 impl Editing {
     pub fn start(remote: &Remote, base: &Path, path: String, name: String) -> Result<Self> {
-        Self::open_with(remote, base, path, name, shell::launch)
+        Self::open_with(remote, base, path, name, launch)
     }
 
     fn open_with(
