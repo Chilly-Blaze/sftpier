@@ -127,9 +127,11 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 </details>
 
 <details>
-<summary><strong>为什么第二个窗口打不开同一个连接？</strong></summary>
+<summary><strong>多个窗口可以同时使用同一个连接吗？</strong></summary>
 
-同一 Windows 会话中，主机、端口和用户名都相同的连接只能由一个窗口使用。先在原窗口点 **返回连接** 或关闭原窗口，再在另一个窗口连接。
+可以。再次启动轻栈，选择同一个连接即可。各窗口可以独立浏览目录和打开终端。多个窗口编辑同一文件时，先保存的版本会回传。其他窗口会保留本地副本，并在检测到版本变化时提示冲突，可选择另存为或确认覆盖。
+
+同一台电脑、同一 Windows 用户下的新版轻栈会协调文件操作。传输、重命名或删除涉及正在使用的文件或目录时，请按提示稍后重试。编辑回传会自动等待并重新核对版本。终端命令、其他客户端和其他电脑不受本机锁约束。
 
 </details>
 
@@ -191,7 +193,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 .\.work\python\Scripts\python.exe -B scripts/sftp-fixture.py .work/fixture --jump
 ```
 
-再在项目根目录运行测试和截图脚本。截图与控件坐标保存在 `.verify`。
+再在项目根目录运行测试和截图脚本。用 `-View shared` 可验证两个窗口能同时打开同一连接。截图与控件坐标保存在 `.verify`。
 
 ```powershell
 $env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture/port

@@ -291,8 +291,13 @@ pub(super) fn send(
         nodes: Vec::new(),
         pack_details: true,
     };
+    let mut locks = remote.locks()?;
+    for name in &names {
+        require_leaf(name)?;
+        locks.tree(&join(&plan.source, name));
+    }
+    let _lock = locks.lock()?;
     for name in names {
-        require_leaf(&name)?;
         plan.scan(remote, name, 0, &link, None)?;
     }
     link.frame(&plan)?;
@@ -396,6 +401,11 @@ pub(super) fn receive(
             }
         }
     }
+    let mut locks = remote.locks()?;
+    for root in plan.roots() {
+        locks.tree(&join(&target, &root.path));
+    }
+    let _lock = locks.lock()?;
     for root in plan.roots() {
         if remote.exists(&join(&target, &root.path))? {
             return Err(failure(format!("目标已存在：{}", root.path)));
@@ -411,6 +421,7 @@ pub(super) fn receive(
             continue;
         }
         let stage = join(&target, &format!(".sftpier-{}.partial", unique_id()));
+        let _stage_lock = remote.locks()?.tree(&stage).lock()?;
         remote.sftp.mkdir(Path::new(&stage), 0o700)?;
         let mut publishing = false;
         let mut push_pending = false;

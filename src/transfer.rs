@@ -195,6 +195,7 @@ fn run_bound(
     report(progress.clone());
     let mut plan = Vec::new();
     let mut ends = Vec::new();
+    let _lock;
     match transfer {
         Transfer::Send {
             pipe,
@@ -207,13 +208,21 @@ fn run_bound(
             return peer::receive(remote, pipe, target, stop, progress, &mut report);
         }
         Transfer::Upload { paths, target } => {
+            let mut locks = remote.locks()?;
+            let mut roots = Vec::new();
             for local in paths {
+                check_stop(stop)?;
                 let leaf = local
                     .file_name()
                     .and_then(|s| s.to_str())
                     .filter(|s| valid_leaf(s))
                     .ok_or_else(|| failure(format!("无法上传此名称：{}", local.display())))?;
                 let dest = join(&target, leaf);
+                locks.local_tree(&local)?.tree(&dest);
+                roots.push((local, dest));
+            }
+            _lock = locks.lock()?;
+            for (local, dest) in roots {
                 plan_upload(local, dest, &mut plan, stop, 0)?;
                 ends.push(plan.len());
             }
@@ -226,6 +235,14 @@ fn run_bound(
             if !target.is_dir() {
                 return Err(failure("请选择现有本地目录。"));
             }
+            let mut locks = remote.locks()?;
+            for entry in &entries {
+                check_stop(stop)?;
+                locks
+                    .tree(&join(&source, &entry.name))
+                    .local_tree(&local_child(&target, &entry.name)?)?;
+            }
+            _lock = locks.lock()?;
             for entry in entries {
                 plan_download(
                     remote,
@@ -828,6 +845,17 @@ mod tests {
             paths: vec![source.clone()],
             target: "/".into(),
         };
+        let second = Remote::connect(&profile, &base).unwrap();
+        let writing = second
+            .locks()
+            .unwrap()
+            .tree(&join("/", &name))
+            .lock()
+            .unwrap();
+        let blocked = run(&mut remote, upload(), &stop, |_| {}).unwrap_err();
+        assert!(blocked.to_string().contains("其他窗口"));
+        assert!(!remote.exists(&join("/", &name)).unwrap());
+        drop(writing);
         let cancel = Stop::default();
         let error = run(&mut remote, upload(), &cancel, |p| {
             if p.bytes > 0 {

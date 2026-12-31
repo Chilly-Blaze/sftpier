@@ -16,6 +16,7 @@ use std::{
 };
 
 mod jump;
+mod locks;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -261,7 +262,9 @@ impl Remote {
         match action {
             Mutation::Create(name) => {
                 require_leaf(&name)?;
-                self.exclusive(&join(directory, &name), 0o644)?.close()?;
+                let path = join(directory, &name);
+                let _lock = self.locks()?.tree(&path).lock()?;
+                self.exclusive(&path, 0o644)?.close()?;
                 Ok((name, "已新建文件"))
             }
             Mutation::Rename { from, to } => {
@@ -270,12 +273,14 @@ impl Remote {
                 if from == to {
                     return Ok((to, "名称保持原样"));
                 }
+                let source = join(directory, &from);
                 let target = join(directory, &to);
+                let _lock = self.locks()?.tree(&source).tree(&target).lock()?;
                 if self.exists(&target)? {
                     return Err(failure("目标名称已存在。"));
                 }
                 self.sftp.rename(
-                    Path::new(&join(directory, &from)),
+                    Path::new(&source),
                     Path::new(&target),
                     Some(RenameFlags::empty()),
                 )?;
@@ -284,10 +289,12 @@ impl Remote {
             Mutation::Copy(name) => {
                 require_leaf(&name)?;
                 let source = join(directory, &name);
+                let _source = self.locks()?.tree(&source).lock()?;
                 let stat = self.sftp.lstat(Path::new(&source))?;
                 for index in 1..=10_000 {
                     let candidate = copy_name(&name, stat.is_dir(), index);
                     let target = join(directory, &candidate);
+                    let _target = self.locks()?.tree(&target).lock()?;
                     if self.exists(&target)? {
                         continue;
                     }
@@ -307,12 +314,15 @@ impl Remote {
                 Err(failure("无法分配副本名称。"))
             }
             Mutation::Delete(names) => {
+                let mut locks = self.locks()?;
                 for name in &names {
                     require_leaf(name)?;
+                    locks.tree(&join(directory, name));
                     if self.platform == Platform::Windows && drive(name) {
                         return Err(failure("无法删除 Windows 盘符。"));
                     }
                 }
+                let _lock = locks.lock()?;
                 let started = Instant::now();
                 let mut last = started;
                 let mut removed = 0usize;
@@ -805,13 +815,6 @@ impl Worker {
         let (commands, inbox) = mpsc::channel();
         let (outbox, events) = mpsc::channel();
         thread::spawn(move || {
-            let lease = match profile.reserve() {
-                Ok(handle) => std::sync::Arc::new(handle),
-                Err(e) => {
-                    let _ = outbox.send(Event::Failed(e.to_string()));
-                    return;
-                }
-            };
             let connected = Remote::connect(&profile, &base).and_then(|mut remote| {
                 let directory = remote
                     .browse(&profile.path)
@@ -826,12 +829,7 @@ impl Worker {
                 }
             };
             remote.events = Some(outbox.clone());
-            let monitor = crate::monitor::Monitor::start(
-                profile,
-                base.clone(),
-                directory.platform,
-                lease.clone(),
-            );
+            let monitor = crate::monitor::Monitor::start(profile, base.clone(), directory.platform);
             if outbox.send(Event::Ready(directory, monitor)).is_err() {
                 return;
             }
@@ -1162,6 +1160,25 @@ mod tests {
             .mutate(&test_dir, Mutation::Create("新建.txt".into()))
             .unwrap();
         assert_eq!(created.0, "新建.txt");
+        let other = Remote::connect(&profile, &path).unwrap();
+        let writing = other
+            .locks()
+            .unwrap()
+            .tree(&join(&test_dir, "新建.txt"))
+            .lock()
+            .unwrap();
+        let folder = test_dir.trim_start_matches('/');
+        for action in [
+            Mutation::Rename {
+                from: folder.into(),
+                to: format!("{folder}-new"),
+            },
+            Mutation::Delete(vec![folder.into()]),
+        ] {
+            let error = remote.mutate("/", action).unwrap_err();
+            assert!(error.to_string().contains("其他窗口"));
+        }
+        drop(writing);
         assert!(
             remote
                 .mutate(&test_dir, Mutation::Create("新建.txt".into()))

@@ -5,14 +5,13 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     os::windows::ffi::OsStringExt,
-    os::windows::io::{FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LocalFree},
+    Foundation::LocalFree,
     Security::Cryptography::*,
-    System::{Com::CoTaskMemFree, Threading::CreateMutexW},
+    System::Com::CoTaskMemFree,
     UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
 };
 use zeroize::Zeroizing;
@@ -162,45 +161,6 @@ impl Profile {
             platform: previous.map_or_default(|profile| profile.platform),
             extra: previous.map_or_default(|profile| profile.extra.clone()),
         })
-    }
-
-    pub fn reserve(&self) -> io::Result<OwnedHandle> {
-        use sha2::{Digest, Sha256};
-        let host = self
-            .target
-            .host
-            .trim_matches(['[', ']'])
-            .trim_end_matches('.')
-            .to_lowercase();
-        let host = host
-            .parse::<std::net::IpAddr>()
-            .map_or(host, |ip| ip.to_string());
-        let user = if self.platform == Platform::Windows {
-            self.target.user.to_lowercase()
-        } else {
-            self.target.user.clone()
-        };
-        let mut digest = Sha256::new();
-        for jump in &self.jumps {
-            digest.update(jump.address());
-            digest.update([0]);
-        }
-        digest.update(format!("{host}\0{}\0{user}", self.target.port));
-        let hash = digest.finalize();
-        let name = crate::win::wide(&format!(r"Local\SftPier.Connection.{hash:x}"));
-        // Object lifetime, not thread ownership, spans reconnects and monitoring.
-        unsafe {
-            let raw = CreateMutexW(null(), 0, name.as_ptr());
-            if raw.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let existing = GetLastError() == ERROR_ALREADY_EXISTS;
-            let handle = OwnedHandle::from_raw_handle(raw);
-            if existing {
-                return Err(io::Error::other("此连接已在另一个轻栈窗口中使用。"));
-            }
-            Ok(handle)
-        }
     }
 }
 
@@ -656,16 +616,6 @@ mod tests {
         }
         assert!(store.change(Some(0), None).is_err());
         assert_eq!(store.items().len(), 2);
-        let mut alias = store.items()[0].clone();
-        alias.target.host = "LOCALHOST.".into();
-        alias.path = "/srv".into();
-        alias.name = "别名".into();
-        let lease = store.items()[0].reserve().unwrap();
-        assert!(alias.reserve().is_err());
-        alias.target.port += 1;
-        assert!(alias.reserve().is_ok());
-        drop(lease);
-        assert!(store.items()[0].reserve().is_ok());
         let content = fs::read_to_string(path.join("connections.json")).unwrap();
         assert!(!content.contains("round-trip-credential"));
         drop(store);

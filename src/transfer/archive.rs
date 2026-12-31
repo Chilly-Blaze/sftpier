@@ -37,6 +37,7 @@ pub(super) fn try_stream(
                 return Err(failure(format!("目标已存在：{dest}")));
             }
             let stage = join(parent(dest, remote.platform), &stage);
+            let _lock = remote.locks()?.tree(&stage).lock()?;
             remote.sftp.mkdir(Path::new(&stage), 0o700)?;
             let sent = with_position(upload(remote, plan, &stage, stop, &mut advance), progress);
             if let Err(e) = &sent {
@@ -62,6 +63,7 @@ pub(super) fn try_stream(
         }
         Item::Download { local, .. } => {
             let stage = local.with_file_name(stage);
+            let _lock = remote.locks()?.local_tree(&stage)?.lock()?;
             fs::create_dir(&stage)?;
             let received =
                 with_position(download(remote, plan, &stage, stop, &mut advance), progress);

@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','new-key','advanced','probe-ok','probe-fail','probe-jump','jump-edit','remote','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','new-key','advanced','probe-ok','probe-fail','probe-jump','jump-edit','remote','shared','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -91,13 +91,39 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class,[IntPtr]$Except = [I
     throw "Window $Class did not appear"
 }
 
+function Save-WindowImage([IntPtr]$handle, [string]$FileName) {
+    $name = Join-Path $destination $FileName
+    [void][Capture]::DwmFlush()
+    $frame = [Capture+Rect]::new()
+    $bounds = [Capture+Rect]::new()
+    if (![Capture]::GetWindowRect($handle, [ref]$bounds)) { throw 'GetWindowRect failed' }
+    if ([Capture]::DwmGetWindowAttribute($handle, 9, [ref]$frame, 16) -ne 0) { $frame = $bounds }
+    $full = [Drawing.Bitmap]::new(($bounds.Right - $bounds.Left), ($bounds.Bottom - $bounds.Top))
+    $graphics = [Drawing.Graphics]::FromImage($full)
+    try {
+        $dc = $graphics.GetHdc()
+        try {
+            if (![Capture]::PrintWindow($handle, $dc, 2)) { throw 'PrintWindow failed' }
+        } finally { $graphics.ReleaseHdc($dc) }
+        $crop = [Drawing.Rectangle]::FromLTRB(($frame.Left-$bounds.Left), ($frame.Top-$bounds.Top),
+            ($frame.Right-$bounds.Left), ($frame.Bottom-$bounds.Top))
+        $image = $full.Clone($crop, [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+        try {
+            $image.Save("$name.png", [Drawing.Imaging.ImageFormat]::Png)
+            [IO.File]::WriteAllText("$name-controls.txt", [Capture]::Tree($handle))
+            Get-Item -LiteralPath "$name.png"
+        } finally { $image.Dispose() }
+    } finally { $graphics.Dispose(); $full.Dispose() }
+}
+
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @('--verify-ui')
-if ($View -in 'remote','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
+if ($View -in 'remote','shared','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
     if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
+    if ($View -eq 'shared') { $appArguments[2] = 'remote' }
 }
 $process = Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
 try {
@@ -107,6 +133,18 @@ try {
     [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $Width, $Height, 0x40)
     [void][Capture]::SetForegroundWindow($main)
     $handle = $main
+    if ($View -eq 'shared') {
+        $second = Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
+        $other = Get-WindowHandle $second.Id 'SftPier.Main'
+        [void][Capture]::ShowWindow($other, 5)
+        [void][Capture]::SetWindowPos($other, [IntPtr]::Zero, 96, 96, $Width, $Height, 0x40)
+        foreach ($window in $main, $other) {
+            for ($i=0; $i -lt 100 -and ![Capture]::Tree($window).Contains('已连接'); $i++) {
+                Start-Sleep -Milliseconds 100
+            }
+            if (![Capture]::Tree($window).Contains('已连接')) { throw [Capture]::Tree($window) }
+        }
+    }
     if ($View -eq 'resized') {
         for ($targetWidth = 880; $targetWidth -ge 660; $targetWidth -= 11) {
             [void][Capture]::SetWindowPos($main, [IntPtr]::Zero, 64, 64, $targetWidth, 495, 0x54)
@@ -278,28 +316,10 @@ try {
     if ($View.StartsWith('monitor-') -or $View -eq 'transfers' -or $handle -ne $main) {
         Start-Sleep -Milliseconds 350
     }
-    [void][Capture]::DwmFlush()
-    $frame = [Capture+Rect]::new()
-    $bounds = [Capture+Rect]::new()
-    if (![Capture]::GetWindowRect($handle, [ref]$bounds)) { throw 'GetWindowRect failed' }
-    if ([Capture]::DwmGetWindowAttribute($handle, 9, [ref]$frame, 16) -ne 0) { $frame = $bounds }
-    $full = [Drawing.Bitmap]::new(($bounds.Right - $bounds.Left), ($bounds.Bottom - $bounds.Top))
-    $graphics = [Drawing.Graphics]::FromImage($full)
-    try {
-        $dc = $graphics.GetHdc()
-        try {
-            if (![Capture]::PrintWindow($handle, $dc, 2)) { throw 'PrintWindow failed' }
-        } finally { $graphics.ReleaseHdc($dc) }
-        $crop = [Drawing.Rectangle]::FromLTRB(($frame.Left-$bounds.Left), ($frame.Top-$bounds.Top),
-            ($frame.Right-$bounds.Left), ($frame.Bottom-$bounds.Top))
-        $image = $full.Clone($crop, [Drawing.Imaging.PixelFormat]::Format32bppRgb)
-        try {
-            $name = Join-Path $destination "$Stage-$View"
-            $image.Save("$name.png", [Drawing.Imaging.ImageFormat]::Png)
-            [IO.File]::WriteAllText("$name-controls.txt", [Capture]::Tree($handle))
-            Get-Item -LiteralPath "$name.png"
-        } finally { $image.Dispose() }
-    } finally { $graphics.Dispose(); $full.Dispose() }
+    Save-WindowImage $handle "$Stage-$View"
+    if ($View -eq 'shared') {
+        Save-WindowImage $other "$Stage-$View-2"
+    }
     if ($View.StartsWith('probe-')) {
         $base = Join-Path $root ".work/verify-ui-0-$($process.Id)"
         if (Test-Path "$base/known-hosts.json") { throw 'Probe wrote a pin' }
@@ -381,6 +401,10 @@ try {
         'Default editor opened and closed, save uploaded, isolated file cleaned'
     }
 } finally {
+    if ($second -and !$second.HasExited) {
+        if ($other) { [void][Capture]::PostMessage($other, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero) }
+        if (!$second.WaitForExit(3000)) { $second.Kill() }
+    }
     if ($originalTime) { $remote.LastWriteTimeUtc = $originalTime }
     if ($editor -and $editor -ne [IntPtr]::Zero -and [Capture]::IsWindowVisible($editor)) {
         [void][Capture]::PostMessage($editor, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
