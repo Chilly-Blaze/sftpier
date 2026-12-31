@@ -66,7 +66,8 @@ impl App {
     pub(super) unsafe fn edit_event(&mut self, hwnd: HWND, event: EditEvent) {
         match event {
             EditEvent::Conflict(name, overwrite) => {
-                let reply = match dialog::collision(hwnd, &name, overwrite, false, false) {
+                let reply = match dialog::collision(hwnd, &name, overwrite, dialog::Collision::Edit)
+                {
                     CollisionChoice::Rename(name) => Command::ResolveEdit(Some(name)),
                     CollisionChoice::Overwrite => Command::ResolveEdit(None),
                     CollisionChoice::Cancel => Command::KeepEdit,

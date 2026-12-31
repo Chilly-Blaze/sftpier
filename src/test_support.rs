@@ -1,7 +1,7 @@
 //! Synthetic credentials, directories and the non-interactive transfer policy
 //! are available to the test binary only.
 use crate::{
-    config::{Login, Profile},
+    config::{Endpoint, Login, Platform, Profile},
     remote::{Remote, Result, failure},
     storage::unique_id,
     transfer::{self, Progress, Stop, Transfer},
@@ -24,12 +24,15 @@ pub(crate) fn profile() -> Result<Profile> {
 pub(crate) fn login(login: impl Into<Login>) -> Result<Profile> {
     Ok(Profile::new(
         "fixture".into(),
-        "127.0.0.1".into(),
-        std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
-        "fixture".into(),
+        Endpoint::new(
+            "127.0.0.1".into(),
+            std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
+            "fixture".into(),
+            login,
+            None,
+        )?,
         "/".into(),
-        login,
-        None,
+        Platform::Linux,
     )?)
 }
 

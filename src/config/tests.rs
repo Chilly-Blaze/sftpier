@@ -31,12 +31,15 @@ fn startup_without_legacy_data_only_creates_files_on_first_write() -> io::Result
         None,
         Profile::new(
             "sample".into(),
-            "localhost".into(),
-            22,
-            "user".into(),
+            Endpoint::new(
+                "localhost".into(),
+                22,
+                "user".into(),
+                Login::Key(PathBuf::new()),
+                None,
+            )?,
             ".".into(),
-            Login::Key(PathBuf::new()),
-            None,
+            Platform::Linux,
         )?,
     )?;
     assert!(base.join(CONNECTIONS).is_file());
@@ -48,12 +51,15 @@ fn key_mode_never_reuses_a_password() {
     let make = |login: Login, old: Option<&Profile>| {
         Profile::new(
             "测试".into(),
-            "server".into(),
-            22,
-            "root".into(),
+            Endpoint::new(
+                "server".into(),
+                22,
+                "root".into(),
+                login,
+                old.map(|p| &p.target),
+            )?,
             "/".into(),
-            login,
-            old,
+            Platform::Linux,
         )
     };
     let password = make(Login::Password(Zeroizing::new("secret".into())), None).unwrap();
@@ -125,12 +131,15 @@ fn imports_once_across_exe_moves_and_round_trips_extensions() -> io::Result<()> 
     assert_eq!(first.target.secret, secret);
     let edited = Profile::new(
         "编辑后".into(),
-        first.target.host.clone(),
-        first.target.port,
-        first.target.user.clone(),
+        Endpoint::new(
+            first.target.host.clone(),
+            first.target.port,
+            first.target.user.clone(),
+            Zeroizing::default(),
+            Some(&first.target),
+        )?,
         first.path.clone(),
-        Zeroizing::default(),
-        Some(first),
+        first.platform,
     )?;
     profiles.save(Some(0), edited)?;
     let saved: serde_json::Value = read_json(&base.join(CONNECTIONS))?.unwrap();
@@ -203,12 +212,16 @@ fn saves_two_profiles_reopens_and_preserves_password_when_editing() {
     for name in ["一", "二"] {
         let p = Profile::new(
             name.into(),
-            "localhost".into(),
-            22,
-            "user".into(),
+            Endpoint::new(
+                "localhost".into(),
+                22,
+                "user".into(),
+                Zeroizing::new("round-trip-credential".into()),
+                None,
+            )
+            .unwrap(),
             "".into(),
-            Zeroizing::new("round-trip-credential".into()),
-            None,
+            Platform::Linux,
         )
         .unwrap();
         if name == "一" {
@@ -226,12 +239,16 @@ fn saves_two_profiles_reopens_and_preserves_password_when_editing() {
     assert_eq!(store.items().len(), 2);
     let p = Profile::new(
         "新名称".into(),
-        "localhost".into(),
-        2222,
-        "user".into(),
+        Endpoint::new(
+            "localhost".into(),
+            2222,
+            "user".into(),
+            Zeroizing::default(),
+            Some(&store.items()[0].target),
+        )
+        .unwrap(),
         "/srv".into(),
-        Zeroizing::default(),
-        Some(&store.items()[0]),
+        Platform::Linux,
     )
     .unwrap();
     store.save(Some(0), p).unwrap();
@@ -323,12 +340,15 @@ fn concurrent_appends_merge_and_stale_replacements_are_rejected() -> io::Result<
         let mut profiles = Profiles::open_at(base.clone())?;
         let profile = Profile::new(
             name.into(),
-            "host".into(),
-            22,
-            "user".into(),
+            Endpoint::new(
+                "host".into(),
+                22,
+                "user".into(),
+                Login::Key(PathBuf::new()),
+                None,
+            )?,
             ".".into(),
-            Login::Key(PathBuf::new()),
-            None,
+            Platform::Linux,
         )?;
         start.wait();
         profiles.save(None, profile)

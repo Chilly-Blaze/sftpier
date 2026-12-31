@@ -15,12 +15,15 @@ fn two_jump_login_transfer_and_reconnect() -> Result<()> {
     let password = || Zeroizing::new("loopback-fixture".to_string());
     let mut profile = Profile::new(
         "跳板".into(),
-        "target.internal".into(),
-        2200,
-        "fixture".into(),
+        Endpoint::new(
+            "target.internal".into(),
+            2200,
+            "fixture".into(),
+            password(),
+            None,
+        )?,
         "/".into(),
-        password(),
-        None,
+        Platform::Linux,
     )?;
     profile.jumps = vec![
         Endpoint::new(
@@ -149,12 +152,16 @@ fn password_login_browse_and_reject_changed_host_key() {
     );
     let invalid = Profile::new(
         "测试".into(),
-        "127.0.0.1".into(),
-        port,
-        "fixture".into(),
+        Endpoint::new(
+            "127.0.0.1".into(),
+            port,
+            "fixture".into(),
+            Zeroizing::new("wrong-fixture-password".into()),
+            None,
+        )
+        .unwrap(),
         "/".into(),
-        Zeroizing::new("wrong-fixture-password".into()),
-        None,
+        Platform::Linux,
     )
     .unwrap();
     assert!(

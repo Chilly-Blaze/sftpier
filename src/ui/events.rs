@@ -68,7 +68,12 @@ impl App {
                 reply,
             } => {
                 if !self.activity.stop().is_some_and(Stop::cancelled) {
-                    let choice = dialog::collision(hwnd, &name, overwrite, true, directory);
+                    let choice = dialog::collision(
+                        hwnd,
+                        &name,
+                        overwrite,
+                        dialog::Collision::Upload { directory },
+                    );
                     let _ = reply.send(choice);
                 }
             }

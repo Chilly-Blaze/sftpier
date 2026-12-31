@@ -1,7 +1,7 @@
 //! Local acceptance scenarios. The release build never parses fixture arguments.
 use super::{App, Startup};
 use crate::{
-    config::{Platform, Profile, Profiles},
+    config::{Endpoint, Platform, Profile, Profiles},
     transfer::Transfer,
 };
 use std::{env, io};
@@ -29,18 +29,23 @@ impl Startup {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                let mut profile = Profile::new(
+                let platform = if view == "monitor-windows" {
+                    Platform::Windows
+                } else {
+                    Platform::Linux
+                };
+                let profile = Profile::new(
                     "本地验收服务器".into(),
-                    "127.0.0.1".into(),
-                    port,
-                    "fixture".into(),
+                    Endpoint::new(
+                        "127.0.0.1".into(),
+                        port,
+                        "fixture".into(),
+                        Zeroizing::new("loopback-fixture".into()),
+                        None,
+                    )?,
                     "/".into(),
-                    Zeroizing::new("loopback-fixture".into()),
-                    None,
+                    platform,
                 )?;
-                if view == "monitor-windows" {
-                    profile.platform = Platform::Windows;
-                }
                 (port, Some(Scenario { profile, view }))
             }
             _ => {

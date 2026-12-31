@@ -123,12 +123,9 @@ impl Endpoint {
 impl Profile {
     pub fn new(
         name: String,
-        host: String,
-        port: u16,
-        user: String,
+        target: Endpoint,
         path: String,
-        login: impl Into<Login>,
-        previous: Option<&Self>,
+        platform: Platform,
     ) -> io::Result<Self> {
         if name.is_empty() {
             return Err(io::Error::new(
@@ -136,7 +133,6 @@ impl Profile {
                 "请输入连接名称。",
             ));
         }
-        let target = Endpoint::new(host, port, user, login, previous.map(|p| &p.target))?;
         let path = if path.is_empty() {
             default_path()
         } else {
@@ -147,7 +143,7 @@ impl Profile {
             target,
             jumps: Vec::new(),
             path,
-            platform: previous.map_or_default(|profile| profile.platform),
+            platform,
         })
     }
 }
