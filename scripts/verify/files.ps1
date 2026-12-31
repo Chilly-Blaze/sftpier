@@ -13,8 +13,24 @@ if ($View -eq 'transfers') {
 } else {
     Start-Sleep -Milliseconds 780
 }
-if ($View -in 'remote','shared','remote-new','filter','sort' -or $View.StartsWith('terminal-')) {
+if ($View -in 'remote','shared','remote-new','filter','sort','paths' -or $View.StartsWith('terminal-')) {
     Wait-WindowText $main '已连接 ·'
+}
+if ($View -eq 'paths') {
+    $list = [Capture]::GetDlgItem($main, 100)
+    foreach ($key in 36,40,40) {
+        [void][Capture]::PostMessage($list, 0x100, [UIntPtr]$key, [IntPtr]::Zero)
+    }
+    Start-Sleep -Milliseconds 250
+    try {
+        $menu = Open-ContextMenu $list $ProcessId ([IntPtr](-1)) $ImageBase @(
+            '复制绝对路径', '复制文件名', '原地复制', '打开'
+        )
+        if ($menu['复制绝对路径'] -ne 127 -or $menu['复制文件名'] -ne 128) {
+            throw 'Incorrect path command'
+        }
+    } finally { Close-ContextMenu $main }
+    return
 }
 if ($View -eq 'sort') {
     $list = [Capture]::GetDlgItem($main, 100)

@@ -65,6 +65,7 @@ impl App {
                 SetFocus(self.controls.list);
             }
             BACK if self.can_leave() => self.leave_session(hwnd),
+            COPY_ABSOLUTE | COPY_NAME => self.copy_paths(hwnd, id),
             CREATE_FILE | RENAME | COPY | REMOVE => self.mutate(hwnd, id),
             UPLOAD | DOWNLOAD | CANCEL_TRANSFER | FORCE_TRANSFER => self.transfer_command(hwnd, id),
             END_EDIT => self.end_edit(hwnd),

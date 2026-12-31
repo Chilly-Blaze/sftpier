@@ -4,6 +4,7 @@
 
 mod actions;
 mod controls;
+mod copy_paths;
 mod directory;
 mod drag;
 mod edit;

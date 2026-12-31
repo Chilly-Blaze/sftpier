@@ -2,80 +2,15 @@
 //! immutable history snapshot runs on a worker.
 use super::{View, history::Snapshot};
 use crate::win::{
+    clipboard::{self, ClipboardText},
     invalidate,
-    memory::{Global, with_lock},
-    wide,
 };
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use windows_sys::Win32::{
-    Foundation::*,
-    System::{DataExchange::*, Memory::GlobalSize, Ole::CF_UNICODETEXT},
-};
+use windows_sys::Win32::{Foundation::HWND, System::DataExchange::GetClipboardSequenceNumber};
 
 pub(super) struct PendingCopy {
     sequence: u32,
     result: Receiver<ClipboardText>,
-}
-
-struct Clipboard;
-impl Clipboard {
-    unsafe fn open(hwnd: HWND) -> Option<Self> {
-        if OpenClipboard(hwnd) != 0 {
-            Some(Self)
-        } else {
-            None
-        }
-    }
-
-    unsafe fn text(&self) -> Option<String> {
-        let handle = GetClipboardData(CF_UNICODETEXT.into());
-        if handle.is_null() {
-            return None;
-        }
-        with_lock(handle, |data| {
-            let units = std::slice::from_raw_parts(data.cast::<u16>(), GlobalSize(handle) / 2);
-            let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-            String::from_utf16_lossy(&units[..end])
-        })
-    }
-}
-
-impl Drop for Clipboard {
-    fn drop(&mut self) {
-        unsafe {
-            CloseClipboard();
-        }
-    }
-}
-
-struct ClipboardText(Global);
-impl ClipboardText {
-    fn new(length: usize, units: impl Iterator<Item = u16>) -> Option<Self> {
-        if length <= 1 {
-            return None;
-        }
-        Global::new(length.checked_mul(2)?, |data| unsafe {
-            // GHND zero-fills the final NUL and any unused space.
-            let output = std::slice::from_raw_parts_mut(data.cast::<u16>(), length - 1);
-            for (unit, value) in output.iter_mut().zip(units) {
-                *unit = value;
-            }
-        })
-        .map(Self)
-    }
-
-    unsafe fn publish(self, hwnd: HWND) -> bool {
-        let Some(_clipboard) = Clipboard::open(hwnd) else {
-            return false;
-        };
-        if EmptyClipboard() == 0
-            || SetClipboardData(CF_UNICODETEXT.into(), self.0.handle()).is_null()
-        {
-            return false;
-        }
-        self.0.into_raw();
-        true
-    }
 }
 
 fn paste_bytes(value: &str, bracketed: bool) -> Option<Vec<u8>> {
@@ -102,10 +37,7 @@ impl View {
         let screen = self.viewport.screen(&self.parser);
         let value = screen.contents_between(row, col, end_row, end_col + 1);
         self.pending_copy = None;
-        let units = wide(&value.replace('\n', "\r\n"));
-        if let Some(text) = ClipboardText::new(units.len(), units.into_iter())
-            && text.publish(hwnd)
-        {
+        if clipboard::write(hwnd, &value.replace('\n', "\r\n")) {
             self.selection = None;
             invalidate(hwnd);
         }
@@ -147,7 +79,7 @@ impl View {
         if self.state.running().is_none() {
             return;
         }
-        let Some(text) = Clipboard::open(hwnd).and_then(|c| c.text()) else {
+        let Some(text) = clipboard::read(hwnd) else {
             return;
         };
         if let Some(bytes) = paste_bytes(&text, self.parser.screen().bracketed_paste()) {
@@ -169,21 +101,5 @@ mod tests {
             b"\x1b[200~a\rb\rc[201~\x1b[201~"
         );
         assert!(paste_bytes("\x1b", true).is_none());
-    }
-
-    #[test]
-    fn unicode_copy_owns_a_terminated_block_without_opening_the_system_clipboard() {
-        assert!(ClipboardText::new(1, [0].into_iter()).is_none());
-        let expected = wide("项目📁");
-        let text = ClipboardText::new(expected.len(), expected.iter().copied()).unwrap();
-        unsafe {
-            with_lock(text.0.handle(), |p| {
-                assert_eq!(
-                    std::slice::from_raw_parts(p.cast::<u16>(), expected.len()),
-                    expected
-                );
-            })
-            .unwrap();
-        }
     }
 }

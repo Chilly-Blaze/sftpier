@@ -39,6 +39,33 @@ function Assert-SelectedName([IntPtr]$List, [uint32]$ProcessId, [string]$Expecte
     Start-Sleep -Milliseconds 250
 }
 
+function Open-ContextMenu {
+    param([IntPtr]$Owner, [uint32]$ProcessId, [IntPtr]$Point, [string]$ImageBase, [string[]]$Expected)
+    [void][Capture]::PostMessage($Owner, 0x7b, [UIntPtr]$Owner.ToInt64(), $Point)
+    $popup = Get-WindowHandle $ProcessId '#32768'
+    Start-Sleep -Milliseconds 450
+    $menu = [Capture]::SendMessage($popup, 0x1e1, [UIntPtr]::Zero, [IntPtr]::Zero)
+    $items = [ordered]@{}
+    for ($i = 0; $i -lt [Capture]::GetMenuItemCount($menu); $i++) {
+        $label = [Text.StringBuilder]::new(100)
+        if ([Capture]::GetMenuString($menu, $i, $label, 100, 0x400)) {
+            $items[$label.ToString()] = [Capture]::GetMenuItemID($menu, $i)
+        }
+    }
+    Save-WindowImage $popup $ImageBase | Out-Null
+    $items.GetEnumerator() | ForEach-Object { "$($_.Value) $($_.Key)" } |
+        Set-Content -LiteralPath "$ImageBase-controls.txt"
+    foreach ($label in $Expected) {
+        if (!$items.Contains($label)) { throw "Missing menu item $label in $($items.Keys)" }
+    }
+    return $items
+}
+
+function Close-ContextMenu([IntPtr]$Main) {
+    [void][Capture]::PostMessage($Main, 0x1f, [UIntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 250
+}
+
 # Network actions can outlast the initial animation. Wait for the specific
 # state that accepts the next command, reporting all visible controls on timeout.
 function Wait-WindowText {

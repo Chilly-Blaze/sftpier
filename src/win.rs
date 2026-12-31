@@ -1,5 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
+pub(crate) mod clipboard;
 mod graphics;
 mod icons;
 mod list;

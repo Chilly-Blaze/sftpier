@@ -103,6 +103,10 @@ impl App {
                     add(COPY, "原地复制");
                 }
             }
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, std::ptr::null());
+            add(COPY_ABSOLUTE, "复制绝对路径");
+            add(COPY_NAME, "复制文件名");
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, std::ptr::null());
             if entries.iter().all(|i| {
                 self.entry(*i)
                     .is_some_and(|entry| entry.file() || entry.dir())

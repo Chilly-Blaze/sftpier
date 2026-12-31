@@ -24,6 +24,10 @@ public static class Capture {
     [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr menu);
+    [DllImport("user32.dll")] public static extern int GetMenuItemID(IntPtr menu, int index);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern int GetMenuString(IntPtr menu, int pos, StringBuilder text, int size, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, UIntPtr w, IntPtr l);
     [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)]
     public static extern IntPtr ReadText(IntPtr h, uint m, UIntPtr w, StringBuilder text);
