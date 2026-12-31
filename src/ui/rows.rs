@@ -1,6 +1,6 @@
 //! A visible row always maps to the original model index. The same guard
 //! rebuilds both lists and restores redraw on every exit path.
-use crate::win::{BLUSH, CANVAS, PANEL, animations, blend, invalidate, row};
+use crate::win::{BLUSH, CANVAS, Icon, PANEL, animations, blend, invalidate, row};
 use std::time::Instant;
 use windows_sys::Win32::{
     Foundation::*,
@@ -104,8 +104,8 @@ pub(super) struct Update<'a> {
 }
 
 impl Update<'_> {
-    pub(super) unsafe fn push(&mut self, index: usize, cells: &[&str]) {
-        row(self.list, self.visible.len(), cells);
+    pub(super) unsafe fn push(&mut self, index: usize, icon: Icon, cells: &[&str]) {
+        row(self.list, self.visible.len(), icon, cells);
         self.visible.push(index);
     }
 }

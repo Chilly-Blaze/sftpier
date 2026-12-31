@@ -1,10 +1,12 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod graphics;
+mod icons;
 mod list;
 pub(crate) mod state;
 mod theme;
 pub(crate) use graphics::{buffered, fill, font, measure, paint_text, rounded};
+pub(crate) use icons::{Icon, load_icons};
 pub(crate) use list::{column, list, row, select, selected};
 pub(crate) use theme::*;
 

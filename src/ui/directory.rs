@@ -78,12 +78,12 @@ impl App {
                 if !filter.is_empty() && !entry.name.to_lowercase().contains(&filter) {
                     continue;
                 }
-                let kind = if entry.dir() {
-                    "文件夹"
+                let icon = if entry.dir() {
+                    Icon::Folder
                 } else if entry.file() {
-                    "文件"
+                    Icon::File
                 } else {
-                    "链接 / 特殊"
+                    Icon::Link
                 };
                 let size = if entry.file() {
                     entry.stat.size.map(bytes).unwrap_or_else(|| "—".into())
@@ -95,7 +95,7 @@ impl App {
                     .mtime
                     .map(time_label)
                     .unwrap_or_else(|| "—".into());
-                rows.push(index, &[&entry.name, &size, kind, &modified]);
+                rows.push(index, icon, &[&entry.name, &size, &modified]);
             }
         }
         self.directory_status();

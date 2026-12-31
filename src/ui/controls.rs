@@ -44,7 +44,7 @@ unsafe fn toolbar(parent: HWND, specs: &[(u16, &str, i32)], visible: bool) -> Ve
 
 unsafe fn headings(list: HWND, remote: bool) {
     let titles: &[&str] = if remote {
-        &["名称", "大小", "类型", "修改时间"]
+        &["名称", "大小", "修改时间"]
     } else {
         &["名称", "主机", "用户名"]
     };
@@ -149,6 +149,7 @@ impl Controls {
     }
 
     pub(super) unsafe fn fonts(&mut self, hwnd: HWND) {
+        load_icons(self.list);
         let normal = font(hwnd, 16, FW_NORMAL as i32);
         for child in [
             self.list,
@@ -318,10 +319,9 @@ impl App {
             let narrow = w < s(548);
             let time = s(if narrow { 155 } else { 176 });
             let size = s(if narrow { 82 } else { 96 });
-            let kind = s(if narrow { 65 } else { 83 });
-            vec![w - time - size - kind - s(19), size, kind, time]
+            [w - time - size - s(19), size, time]
         } else {
-            vec![w * 36 / 100, w * 39 / 100, w * 25 / 100 - s(19)]
+            [w * 36 / 100, w * 39 / 100, w * 25 / 100 - s(19)]
         };
         for (index, width) in widths.into_iter().enumerate() {
             let width = width.max(75) as isize;

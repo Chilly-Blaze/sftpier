@@ -1,6 +1,6 @@
 //! Common Controls list views. Both connection and remote lists share
 //! selection, column and text handling.
-use super::{PANEL, child, wide};
+use super::{Icon, PANEL, child, wide};
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::{Controls::*, WindowsAndMessaging::*},
@@ -66,11 +66,16 @@ pub unsafe fn column(list: HWND, index: usize, label: &str, width: i32) {
     SendMessageW(list, LVM_INSERTCOLUMNW, index, &col as *const _ as isize);
 }
 
-pub unsafe fn row(list: HWND, index: usize, cells: &[&str]) {
+pub unsafe fn row(list: HWND, index: usize, icon: Icon, cells: &[&str]) {
     for (column, text) in cells.iter().enumerate() {
         let mut value = wide(text);
         let item = LVITEMW {
-            mask: LVIF_TEXT,
+            mask: if column == 0 {
+                LVIF_TEXT | LVIF_IMAGE
+            } else {
+                LVIF_TEXT
+            },
+            iImage: icon as i32,
             iItem: index as i32,
             iSubItem: column as i32,
             pszText: value.as_mut_ptr(),

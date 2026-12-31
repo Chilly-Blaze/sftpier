@@ -22,6 +22,7 @@ impl App {
                 {
                     rows.push(
                         index,
+                        Icon::Server,
                         &[
                             &profile.name,
                             &format!("{}:{}", profile.target.host, profile.target.port),
