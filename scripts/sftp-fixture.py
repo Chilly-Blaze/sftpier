@@ -325,6 +325,7 @@ def serve(sock, key, root, options):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base", type=Path)
+    parser.add_argument("--managed", action="store_true", help="exit on the runner's stop file")
     parser.add_argument("--jump", action="store_true", help="forward synthetic hosts to this fixture only")
     parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
     parser.add_argument("--terminal", action="store_true", help="serve a synthetic interactive PTY")
@@ -367,8 +368,13 @@ def main():
         pending = options.base / "port.pending"
         pending.write_text(str(options.port), encoding="ascii")
         pending.replace(options.base / "port")
-        while True:
-            sock, _ = listener.accept()
+        if options.managed:
+            listener.settimeout(0.25)
+        while not options.managed or not (options.base / "stop").exists():
+            try:
+                sock, _ = listener.accept()
+            except socket.timeout:
+                continue
             threading.Thread(target=serve, args=(sock, key, root, options), daemon=True).start()
 
 
