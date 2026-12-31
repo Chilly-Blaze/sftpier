@@ -3,8 +3,7 @@
 use super::{Endpoint, Link, Plan, Request, direct, packed, relay};
 use crate::{
     remote::{Remote, Result, failure, join},
-    storage::unique_id,
-    transfer::{Reporter, Route, Stop, cleanup, stream},
+    transfer::{Reporter, Route, Stop, cleanup::RemoteStage, stream},
 };
 use std::{fs::File, io::Read, path::Path};
 
@@ -34,14 +33,12 @@ pub(in crate::transfer) fn receive(
         if route == Route::Packed && !packed::eligible(&plan) {
             continue;
         }
-        let stage = join(&target, &format!(".sftpier-{}.partial", unique_id()));
-        let _stage_lock = remote.locks()?.tree(&stage).lock()?;
-        remote.sftp.mkdir(Path::new(&stage), 0o700)?;
+        let stage = RemoteStage::create(remote, &target)?;
         let mut attempt = Attempt::default();
         let result = copy(
             remote,
             &plan,
-            &stage,
+            stage.path(),
             route,
             &mut link,
             progress,
@@ -51,23 +48,19 @@ pub(in crate::transfer) fn receive(
             stop.check()?;
             link.available()?;
             attempt = Attempt::Publishing;
-            publish(remote, &plan, &stage, &target)
+            publish(remote, &plan, stage.path(), &target)
         });
         let Err(cause) = result else {
-            let _ = remote.sftp.rmdir(Path::new(&stage));
+            stage.finish();
             let _ = link.frame(&Request::Finish(route));
             progress.finish(route);
             return Ok(plan.nodes.len());
         };
 
         if attempt == Attempt::AwaitingPush {
-            return Err(cleanup::leftover(
-                cause.as_ref(),
-                &stage,
-                "源端直传退出状态未确认",
-            ));
+            return Err(stage.abandon(cause.as_ref(), "源端直传退出状态未确认"));
         }
-        cleanup::clean_remote(remote, &stage, stop, cause.as_ref(), progress)?;
+        stage.rollback(stop, cause.as_ref(), progress)?;
         stop.check()?;
         if attempt != Attempt::Copying {
             return Err(cause);

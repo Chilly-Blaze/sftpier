@@ -3,7 +3,7 @@
 mod ustar;
 use super::{
     Phase, Progress, Reporter, Stop,
-    cleanup::clean_remote,
+    cleanup::{RemoteStage, stage_name},
     local::{mode, set_windows_attributes, timestamp},
     plan::Item,
 };
@@ -12,7 +12,6 @@ use crate::{
     config::Platform,
     file_io::{CHUNK, remove_staging},
     remote::{Remote, Result, failure, join, parent},
-    storage::unique_id,
 };
 use std::{
     fs::{self, File},
@@ -34,38 +33,34 @@ pub(super) fn try_stream(
     }
     let before = progress.state.clone();
     progress.start(Phase::Archive);
-    let stage = format!(".sftpier-{}.partial", unique_id());
     let mut advance = |bytes, done| progress.advance(bytes, done);
     let result = match &plan[0] {
         Item::Upload { remote: dest, .. } => {
             if remote.exists(dest)? {
                 return Err(failure(format!("目标已存在：{dest}")));
             }
-            let stage = join(parent(dest, remote.platform), &stage);
-            let _lock = remote.locks()?.tree(&stage).lock()?;
-            remote.sftp.mkdir(Path::new(&stage), 0o700)?;
+            let stage = RemoteStage::create(remote, parent(dest, remote.platform))?;
             let sent = with_position(
-                upload(remote, plan, &stage, stop, &mut advance),
+                upload(remote, plan, stage.path(), stop, &mut advance),
                 &progress.state,
             );
             if let Err(e) = &sent {
-                clean_remote(remote, &stage, stop, e.as_ref(), progress)?;
+                stage.rollback(stop, e.as_ref(), progress)?;
             } else {
                 let publish = stop.check().map_err(Into::into).and_then(|()| {
                     let name = dest.rsplit('/').next().unwrap();
-                    remote.publish_new(&join(&stage, name), dest)
+                    remote.publish_new(&join(stage.path(), name), dest)
                 });
                 if let Err(e) = publish {
-                    clean_remote(remote, &stage, stop, e.as_ref(), progress)?;
+                    stage.rollback(stop, e.as_ref(), progress)?;
                     return Err(e);
                 }
-                // After publication a failed cleanup must never cause a second upload.
-                let _ = remote.sftp.rmdir(Path::new(&stage));
+                stage.finish();
             }
             sent
         }
         Item::Download { local, .. } => {
-            let stage = local.with_file_name(stage);
+            let stage = local.with_file_name(stage_name());
             let _lock = remote.locks()?.local_tree(&stage)?.lock()?;
             fs::create_dir(&stage)?;
             let received = with_position(

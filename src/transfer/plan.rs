@@ -8,7 +8,6 @@ use std::{
     collections::BTreeSet,
     fs::{self, File},
     ops::Range,
-    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -167,7 +166,7 @@ fn plan_upload(
     stop.check()?;
     check_depth(depth)?;
     let meta = fs::symlink_metadata(&local)?;
-    if meta.file_attributes() & 0x400 != 0 || !(meta.is_dir() || meta.is_file()) {
+    if crate::file_io::is_reparse_point(&meta) || !(meta.is_dir() || meta.is_file()) {
         return Err(failure(format!(
             "无法上传链接、重解析点或特殊文件：{}",
             local.display()

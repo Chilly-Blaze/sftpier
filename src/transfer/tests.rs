@@ -107,14 +107,40 @@ fn delayed_archive() -> Result<(PathBuf, Remote, String)> {
 }
 
 #[test]
+#[ignore = "requires project-local loopback SFTP fixture"]
+fn staging_reserves_only_its_tree_and_preserves_unconfirmed_writes() -> Result<()> {
+    use crate::test_support::{profile, sandbox};
+    let base = sandbox()?;
+    let remote = Remote::connect(&profile()?, &base)?;
+    let stage = cleanup::RemoteStage::create(&remote, "/")?;
+    let path = stage.path().to_owned();
+    let child = join(&path, "partial.bin");
+    assert!(remote.locks()?.tree(&child).try_lock()?.is_none());
+    assert!(remote.locks()?.tree("/sibling").try_lock()?.is_some());
+    remote.exclusive(&child, 0o600)?.close()?;
+
+    let reason = failure("模拟传输中断");
+    let error = stage.abandon(reason.as_ref(), "退出状态未确认");
+    assert!(error.to_string().contains(&path));
+    assert!(remote.locks()?.tree(&child).try_lock()?.is_some());
+    assert!(remote.exists(&child)?);
+
+    let next = cleanup::RemoteStage::create(&remote, "/")?;
+    let next_path = next.path().to_owned();
+    next.finish();
+    assert!(!remote.exists(&next_path)?);
+    assert!(remote.exists(&child)?);
+    remote.delete_tree(&path, 0)?;
+    fs::remove_dir_all(base)?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires fixture with --no-cleanup --remove-delay 0.03"]
 fn cancelling_sftp_cleanup_preserves_the_original_error() -> Result<()> {
     let (base, remote, _) = delayed_archive()?;
-    let stage = join(
-        "/",
-        &format!(".sftpier-{}.partial", crate::storage::unique_id()),
-    );
-    remote.sftp.mkdir(Path::new(&stage), 0o700)?;
+    let pending = cleanup::RemoteStage::create(&remote, "/")?;
+    let stage = pending.path().to_owned();
     for index in 0..64 {
         remote
             .exclusive(&join(&stage, &index.to_string()), 0o600)?
@@ -133,13 +159,7 @@ fn cancelling_sftp_cleanup_preserves_the_original_error() -> Result<()> {
                 stop.cancel();
             });
         };
-        cleanup::clean_remote(
-            &remote,
-            &stage,
-            &stop,
-            cause.as_ref(),
-            &mut Reporter::new(&mut emit),
-        )
+        pending.rollback(&stop, cause.as_ref(), &mut Reporter::new(&mut emit))
     });
     let error = result.unwrap_err().to_string();
     assert!(

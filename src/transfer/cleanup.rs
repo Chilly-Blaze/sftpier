@@ -5,11 +5,11 @@ use crate::remote::{command, exec::Exec};
 use crate::{
     config::Platform,
     file_io::remove_local_file,
-    remote::{Remote, Result, failure},
+    remote::{Remote, Result, failure, join},
 };
 use std::{
     error::Error,
-    fs,
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -136,37 +136,78 @@ impl Drop for Budget<'_> {
     }
 }
 
-pub(super) fn clean_remote(
-    remote: &Remote,
-    stage: &str,
-    stop: &Stop,
-    cause: &dyn Error,
-    progress: &mut Reporter,
-) -> Result<()> {
-    if stop.forced() || remote.interrupted() {
-        return Err(leftover(cause, stage, "连接已中断，无法确认远端清理结果"));
+pub(super) fn stage_name() -> String {
+    format!(".sftpier-{}.partial", crate::storage::unique_id())
+}
+
+/// Only a directory we created and locked can be recursively rolled back.
+/// A remote process may still be writing, so Drop must never perform I/O.
+#[must_use]
+pub(super) struct RemoteStage<'a> {
+    remote: &'a Remote,
+    path: String,
+    _lock: File,
+}
+
+impl<'a> RemoteStage<'a> {
+    pub(super) fn create(remote: &'a Remote, parent: &str) -> Result<Self> {
+        let path = join(parent, &stage_name());
+        let lock = remote.locks()?.tree(&path).lock()?;
+        remote.sftp.mkdir(Path::new(&path), 0o700)?;
+        Ok(Self {
+            remote,
+            path,
+            _lock: lock,
+        })
     }
-    let was_cancelled = stop.cancelled();
-    progress.cleaning(cause);
-    if stage.rsplit('/').next().is_some_and(is_stage_name) {
-        match cleanup_command(remote, stage, stop) {
-            Ok(()) => return Ok(()),
-            Err(e)
-                if remote.interrupted()
-                    || stop.forced()
-                    || (!was_cancelled && stop.cancelled()) =>
-            {
-                return Err(leftover(cause, stage, &e.to_string()));
-            }
-            Err(_) => {}
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// All roots have been published. Failure to remove an empty directory
+    /// must not trigger another transfer or rollback of a published root.
+    pub(super) fn finish(self) {
+        let _ = self.remote.sftp.rmdir(Path::new(&self.path));
+    }
+
+    pub(super) fn abandon(self, cause: &dyn Error, reason: &str) -> Cause {
+        leftover(cause, &self.path, reason)
+    }
+
+    pub(super) fn rollback(
+        self,
+        stop: &Stop,
+        cause: &dyn Error,
+        progress: &mut Reporter,
+    ) -> Result<()> {
+        let remote = self.remote;
+        let stage = self.path();
+        if stop.forced() || remote.interrupted() {
+            return Err(leftover(cause, stage, "连接已中断，无法确认远端清理结果"));
         }
+        let was_cancelled = stop.cancelled();
+        progress.cleaning(cause);
+        if stage.rsplit('/').next().is_some_and(is_stage_name) {
+            match cleanup_command(remote, stage, stop) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if remote.interrupted()
+                        || stop.forced()
+                        || (!was_cancelled && stop.cancelled()) =>
+                {
+                    return Err(leftover(cause, stage, &e.to_string()));
+                }
+                Err(_) => {}
+            }
+        }
+        let budget = Budget::new(remote, stop, was_cancelled);
+        let result = remote.delete_tree_checked(stage, 0, &mut || budget.check());
+        if result.is_err() && (stop.forced() || Instant::now() >= budget.deadline) {
+            remote.interrupt();
+        }
+        result.map_err(|e| leftover(cause, stage, &e.to_string()))
     }
-    let budget = Budget::new(remote, stop, was_cancelled);
-    let result = remote.delete_tree_checked(stage, 0, &mut || budget.check());
-    if result.is_err() && (stop.forced() || Instant::now() >= budget.deadline) {
-        remote.interrupt();
-    }
-    result.map_err(|e| leftover(cause, stage, &e.to_string()))
 }
 
 fn cleanup_command(remote: &Remote, stage: &str, stop: &Stop) -> Result<()> {
@@ -193,10 +234,6 @@ fn is_stage_name(name: &str) -> bool {
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
 }
 
-pub(super) fn leftover(
-    cause: &dyn std::error::Error,
-    stage: &str,
-    why: &str,
-) -> Box<dyn std::error::Error + Send + Sync> {
+fn leftover(cause: &dyn Error, stage: &str, why: &str) -> Cause {
     super::failure::leftovers(format!("{cause}\n{why}。远端暂存可能保留：\n{stage}"))
 }

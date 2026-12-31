@@ -5,7 +5,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
-fn reparse(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
@@ -14,7 +14,7 @@ fn reparse(meta: &fs::Metadata) -> bool {
 pub(crate) fn remove_local_file(path: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     let mut permissions = meta.permissions();
-    if !reparse(&meta) && permissions.readonly() {
+    if !is_reparse_point(&meta) && permissions.readonly() {
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions)?;
     }
@@ -25,7 +25,7 @@ pub(crate) fn remove_staging(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if reparse(&meta) {
+    if is_reparse_point(&meta) {
         if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
             let _ = fs::remove_dir(path);
         } else {

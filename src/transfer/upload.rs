@@ -4,8 +4,7 @@ use super::{Collision, CollisionChoice, Resolve, Stop, cleanup::Journal};
 use crate::{
     config::Platform,
     filename::require_leaf,
-    remote::{Remote, Result, Version, failure, join},
-    storage::unique_id,
+    remote::{Remote, Result, Version, failure, join, pending_path},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -92,7 +91,7 @@ pub(super) fn destination(
             CollisionChoice::Overwrite => {
                 let before = before.ok_or_else(|| failure("只能覆盖普通文件。"))?;
                 names.insert(id);
-                let stage = join(directory, &format!(".sftpier-{}.pending", unique_id()));
+                let stage = pending_path(directory);
                 return Ok((stage, Some(Replacement { target, before })));
             }
         }

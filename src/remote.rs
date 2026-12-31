@@ -22,7 +22,7 @@ pub(crate) use auth::{authenticate, authenticated_session, default_key, dial};
 pub(crate) use directory::{Directory, Entry};
 pub(crate) use mutation::Mutation;
 pub(crate) use path::{join, parent, windows_path};
-pub(crate) use publication::{Stamp, Version};
+pub(crate) use publication::{Stamp, Version, pending_path};
 pub(crate) use session::{HEARTBEAT, probe};
 pub(crate) use walk::{MetadataSource, check_depth};
 

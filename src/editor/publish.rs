@@ -4,8 +4,7 @@ use super::{Editing, Recovery, Save, Update, watch::Revision};
 use crate::{
     file_io::{Hash, copy_hashed},
     filename::require_leaf,
-    remote::{Remote, Result, Stamp, Version, failure, join, parent},
-    storage::unique_id,
+    remote::{Remote, Result, Stamp, Version, failure, join, parent, pending_path},
 };
 use std::{fs::File, path::Path};
 
@@ -18,7 +17,7 @@ impl Editing {
     pub(super) fn upload(&mut self, remote: &Remote, current: Revision) -> Result<Option<Update>> {
         let source = &self.recovery.remote;
         let directory = parent(source, remote.platform);
-        let temp = join(directory, &format!(".sftpier-{}.pending", unique_id()));
+        let temp = pending_path(directory);
         let mut locks = remote.locks()?;
         locks.tree(&temp);
         if let Save::As(name) = &self.save {

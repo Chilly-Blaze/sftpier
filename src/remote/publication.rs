@@ -1,11 +1,19 @@
 //! The same snapshot and publication primitives protect uploads and online edits.
-use super::{Remote, Result, failure, is_missing};
+use super::{Remote, Result, failure, is_missing, join};
 use crate::file_io::{Hash, copy_hashed};
 use ssh2::{FileStat, Session};
 use std::{
     io::{self, Read, Write},
     path::Path,
 };
+
+/// Replacements are always staged in the same directory as the destination.
+pub(crate) fn pending_path(directory: &str) -> String {
+    join(
+        directory,
+        &format!(".sftpier-{}.pending", crate::storage::unique_id()),
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
