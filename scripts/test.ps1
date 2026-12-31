@@ -42,6 +42,8 @@ function Invoke-FixtureTests {
 
 Push-Location $root
 try {
+    & $Python -B "$PSScriptRoot/test_size_report.py"
+    if ($LASTEXITCODE) { throw 'Size report tests failed.' }
     Invoke-FixtureTests -Options '--terminal --monitor --jump'
     foreach ($case in $special) { Invoke-FixtureTests @case }
     foreach ($mode in 'ok', 'fail') { Invoke-FixtureTests -Options "--tar $mode" -Tar $mode }
