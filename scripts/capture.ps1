@@ -5,7 +5,7 @@ param(
     [ValidateSet(
         'connections','resized','new','new-windows','new-key','password','advanced',
         'probe-ok','probe-key','probe-fail','probe-jump','jump-edit',
-        'remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict',
+        'remote','shared','upload','unknown','remote-new','filter','sort','transfers','edit','conflict',
         'monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom',
         'terminal-search','terminal-zoom','terminal-scroll','terminal-restore'
     )][string]$View = 'connections',
@@ -28,7 +28,7 @@ $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 . "$PSScriptRoot/verify/window.ps1"
 $imageBase = Join-Path $destination "$Stage-$View"
 $appArguments = @('--verify-ui')
-if ($View -in 'remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict' -or
+if ($View -in 'remote','shared','upload','unknown','remote-new','filter','sort','transfers','edit','conflict' -or
     $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)

@@ -13,8 +13,30 @@ if ($View -eq 'transfers') {
 } else {
     Start-Sleep -Milliseconds 780
 }
-if ($View -in 'remote','shared','remote-new','filter' -or $View.StartsWith('terminal-')) {
+if ($View -in 'remote','shared','remote-new','filter','sort' -or $View.StartsWith('terminal-')) {
     Wait-WindowText $main '已连接 ·'
+}
+if ($View -eq 'sort') {
+    $list = [Capture]::GetDlgItem($main, 100)
+    [void][Capture]::PostMessage($list, 0x100, [UIntPtr]36, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 150
+    # Keep the same directory selected through all three states.
+    foreach ($expectedRow in 5,5,0) {
+        Invoke-ColumnClick $list 1
+        $row = [Capture]::SendMessage($list, 0x100c, [UIntPtr]::MaxValue, [IntPtr]2).ToInt32()
+        if ($row -ne $expectedRow) { throw "Lost selection at row $row, expected $expectedRow" }
+    }
+    foreach ($expected in 'settings.json','archive.bin','备份') {
+        Invoke-ColumnClick $list 1
+        [void][Capture]::PostMessage($list, 0x100, [UIntPtr]36, [IntPtr]::Zero)
+        Assert-SelectedName $list $ProcessId $expected
+    }
+    Invoke-ColumnClick $list 0
+    [void][Capture]::PostMessage($list, 0x100, [UIntPtr]36, [IntPtr]::Zero)
+    Assert-SelectedName $list $ProcessId 'archive.bin'
+    Invoke-ColumnClick $list 2
+    Invoke-ColumnClick $list 1
+    Invoke-ColumnClick $list 1
 }
 if ($View.StartsWith('terminal-')) {
     & "$PSScriptRoot/terminal.ps1" -Main $main -View $View
@@ -77,13 +99,7 @@ if ($View -eq 'transfers') {
 }
 if ($View -eq 'filter') {
     [void][Capture]::PostMessage($filter, 0x100, [UIntPtr]13, [IntPtr]::Zero)
-    [void][Capture]::PostMessage($list, 0x100, [UIntPtr]113, [IntPtr]::Zero)
-    $form = Get-WindowHandle $ProcessId 'SftPier.Form'
-    $value = [Text.StringBuilder]::new(100)
-    [void][Capture]::ReadText([Capture]::GetDlgItem($form, 100), 13, [UIntPtr]100, $value)
-    [void][Capture]::PostMessage($form, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
-    if ($value.ToString() -ne 'README.txt') { throw "Wrong filtered target: $value" }
-    Start-Sleep -Milliseconds 250
+    Assert-SelectedName $list $ProcessId 'README.txt'
     [void][Capture]::PostMessage($list, 0x100, [UIntPtr]27, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 250
     if ([Capture]::IsWindowVisible($filter) -or

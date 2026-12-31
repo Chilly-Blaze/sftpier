@@ -252,6 +252,7 @@ impl App {
         while SendMessageW(self.controls.list, LVM_DELETECOLUMN, 0, 0) != 0 {}
         headings(self.controls.list, remote_view);
         self.rows = Default::default();
+        self.sort = Default::default();
         self.entered = std::time::Instant::now();
         self.layout(hwnd);
         if animations() {

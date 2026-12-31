@@ -13,6 +13,32 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class,[IntPtr]$Except = [I
     throw "Window $Class did not appear"
 }
 
+function Invoke-ColumnClick([IntPtr]$List, [int]$Column) {
+    $header = [Capture]::SendMessage($List, 0x101f, [UIntPtr]::Zero, [IntPtr]::Zero)
+    if ([Capture]::SendMessage($header, 0x1200, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 3) {
+        throw 'Expected three visible columns'
+    }
+    $x = 24
+    for ($i = 0; $i -lt $Column; $i++) {
+        $x += [Capture]::SendMessage($List, 0x101d, [UIntPtr]$i, [IntPtr]::Zero).ToInt32()
+    }
+    $point = [IntPtr]((12 -shl 16) -bor $x)
+    [void][Capture]::PostMessage($header, 0x201, [UIntPtr]1, $point)
+    [void][Capture]::PostMessage($header, 0x202, [UIntPtr]::Zero, $point)
+    Start-Sleep -Milliseconds 160
+}
+
+function Assert-SelectedName([IntPtr]$List, [uint32]$ProcessId, [string]$Expected) {
+    # F2 asks the actual command handler which item its row resolves to.
+    [void][Capture]::PostMessage($List, 0x100, [UIntPtr]113, [IntPtr]::Zero)
+    $form = Get-WindowHandle $ProcessId 'SftPier.Form'
+    $value = [Text.StringBuilder]::new(100)
+    [void][Capture]::ReadText([Capture]::GetDlgItem($form, 100), 13, [UIntPtr]100, $value)
+    [void][Capture]::PostMessage($form, 0x10, [UIntPtr]::Zero, [IntPtr]::Zero)
+    if ($value.ToString() -cne $Expected) { throw "Wrong selected target: $value, expected $Expected" }
+    Start-Sleep -Milliseconds 250
+}
+
 # Network actions can outlast the initial animation. Wait for the specific
 # state that accepts the next command, reporting all visible controls on timeout.
 function Wait-WindowText {

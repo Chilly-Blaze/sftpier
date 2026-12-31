@@ -1,5 +1,5 @@
 //! File-list presentation, selection and navigation.
-use super::{App, metrics::bytes};
+use super::{App, metrics::bytes, sort::Key};
 use crate::{
     remote::{Directory, Entry},
     win::*,
@@ -70,36 +70,44 @@ impl App {
         let Some(dir) = &self.directory else {
             return;
         };
-        let filter = text(self.controls.filter).trim().to_lowercase();
         label(self.controls.path, &dir.path);
-        {
-            let mut rows = self.rows.replace(self.controls.list);
-            for (index, entry) in dir.entries.iter().enumerate() {
-                if !filter.is_empty() && !entry.name.to_lowercase().contains(&filter) {
-                    continue;
-                }
-                let icon = if entry.dir() {
-                    Icon::Folder
-                } else if entry.file() {
-                    Icon::File
-                } else {
-                    Icon::Link
-                };
-                let size = if entry.file() {
-                    entry.stat.size.map(bytes).unwrap_or_else(|| "—".into())
-                } else {
-                    "—".into()
-                };
-                let modified = entry
-                    .stat
-                    .mtime
-                    .map(time_label)
-                    .unwrap_or_else(|| "—".into());
-                rows.push(index, icon, &[&entry.name, &size, &modified]);
-            }
-        }
+        self.render_entries();
         self.directory_status();
         self.selection_changed();
+    }
+
+    pub(super) unsafe fn render_entries(&mut self) {
+        let Some(dir) = &self.directory else { return };
+        let filter = text(self.controls.filter).trim().to_lowercase();
+        let mut visible: Vec<_> = (0..dir.entries.len())
+            .filter(|&i| filter.is_empty() || dir.entries[i].name.to_lowercase().contains(&filter))
+            .collect();
+        self.sort.arrange(&mut visible, |column, i| {
+            let entry = &dir.entries[i];
+            match column {
+                0 => Key::Text(entry.name.to_lowercase()),
+                1 => entry.file_size().into(),
+                _ => entry.stat.mtime.into(),
+            }
+        });
+        let mut rows = self.rows.replace(self.controls.list);
+        for index in visible {
+            let entry = &dir.entries[index];
+            let icon = if entry.dir() {
+                Icon::Folder
+            } else if entry.file() {
+                Icon::File
+            } else {
+                Icon::Link
+            };
+            let size = entry.file_size().map(bytes).unwrap_or_else(|| "—".into());
+            let modified = entry
+                .stat
+                .mtime
+                .map(time_label)
+                .unwrap_or_else(|| "—".into());
+            rows.push(index, icon, &[&entry.name, &size, &modified]);
+        }
     }
 
     pub(super) unsafe fn directory_status(&self) {

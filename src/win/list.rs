@@ -66,6 +66,24 @@ pub unsafe fn column(list: HWND, index: usize, label: &str, width: i32) {
     SendMessageW(list, LVM_INSERTCOLUMNW, index, &col as *const _ as isize);
 }
 
+pub unsafe fn sort_indicator(list: HWND, active: Option<(usize, bool)>) {
+    let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
+    for index in 0..SendMessageW(header, HDM_GETITEMCOUNT, 0, 0) {
+        let index = index as usize;
+        let mut item = HDITEMW {
+            mask: HDI_FORMAT,
+            ..Default::default()
+        };
+        if SendMessageW(header, HDM_GETITEMW, index, &mut item as *mut _ as isize) != 0 {
+            item.fmt &= !(HDF_SORTUP | HDF_SORTDOWN);
+            if let Some((_, ascending)) = active.filter(|&(i, _)| i == index) {
+                item.fmt |= if ascending { HDF_SORTUP } else { HDF_SORTDOWN };
+            }
+            SendMessageW(header, HDM_SETITEMW, index, &item as *const _ as isize);
+        }
+    }
+}
+
 pub unsafe fn row(list: HWND, index: usize, icon: Icon, cells: &[&str]) {
     for (column, text) in cells.iter().enumerate() {
         let mut value = wide(text);

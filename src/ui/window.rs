@@ -113,13 +113,14 @@ unsafe fn dispatch(
 }
 
 impl App {
-    unsafe fn notify(&self, hwnd: HWND, lp: LPARAM) -> Option<LRESULT> {
+    unsafe fn notify(&mut self, hwnd: HWND, lp: LPARAM) -> Option<LRESULT> {
         let notice = &*(lp as *const NMHDR);
         if notice.hwndFrom != self.controls.list {
             return None;
         }
         match notice.code {
-            NM_DBLCLK => {
+            LVN_COLUMNCLICK => self.sort_by_column((*(lp as *const NMLISTVIEW)).iSubItem),
+            NM_DBLCLK if (*(lp as *const NMITEMACTIVATE)).iItem >= 0 => {
                 PostMessageW(hwnd, WM_COMMAND, CONNECT as usize, 0);
             }
             LVN_BEGINDRAG if self.directory.is_some() && !self.activity.busy() => {

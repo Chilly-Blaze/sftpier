@@ -18,6 +18,10 @@ impl Entry {
     pub fn file(&self) -> bool {
         self.stat.is_file()
     }
+
+    pub fn file_size(&self) -> Option<u64> {
+        if self.file() { self.stat.size } else { None }
+    }
 }
 
 #[derive(Debug)]

@@ -1,6 +1,6 @@
 //! A visible row always maps to the original model index. The same guard
 //! rebuilds both lists and restores redraw on every exit path.
-use crate::win::{BLUSH, CANVAS, Icon, PANEL, animations, blend, invalidate, row};
+use crate::win::{BLUSH, CANVAS, Icon, PANEL, animations, blend, invalidate, row, select};
 use std::time::Instant;
 use windows_sys::Win32::{
     Foundation::*,
@@ -26,6 +26,18 @@ impl Rows {
 
     pub(super) fn len(&self) -> usize {
         self.visible.len()
+    }
+
+    pub(super) unsafe fn restore(&self, list: HWND, mut indices: Vec<usize>) {
+        if indices.is_empty() {
+            return;
+        }
+        indices.sort_unstable();
+        for (row, index) in self.visible.iter().enumerate() {
+            if indices.binary_search(index).is_ok() {
+                select(list, row);
+            }
+        }
     }
 
     pub(super) unsafe fn replace(&mut self, list: HWND) -> Update<'_> {

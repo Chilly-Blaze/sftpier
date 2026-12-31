@@ -14,6 +14,7 @@ mod metrics;
 mod paint;
 mod profiles;
 mod rows;
+mod sort;
 mod transfer_status;
 mod transfers;
 #[cfg(feature = "verify-ui")]
@@ -76,6 +77,7 @@ struct App {
     scenario: Option<verify::Scenario>,
     controls: Controls,
     rows: Rows,
+    sort: sort::Sort,
     profiles: Profiles,
     terminal: terminal::Dock,
     session: Option<Worker>,
@@ -96,6 +98,7 @@ impl App {
         let mut app = Self {
             controls,
             rows: Rows::default(),
+            sort: sort::Sort::default(),
             profiles: startup.profiles,
             #[cfg(feature = "verify-ui")]
             scenario: startup.scenario,

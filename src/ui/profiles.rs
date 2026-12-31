@@ -1,5 +1,5 @@
 //! Connection-manager actions operate on profile indices, never list rows.
-use super::{Activity, App, ids::*};
+use super::{Activity, App, ids::*, sort::Key};
 use crate::{config::Profile, dialog, win::*, worker::Worker};
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::MB_ICONQUESTION};
 
@@ -13,23 +13,38 @@ impl App {
     pub(super) unsafe fn populate(&mut self) {
         let filter = text(self.controls.search).trim().to_lowercase();
         let previous = self.profile_index();
+        let profiles = self.profiles.items();
+        let mut visible: Vec<_> = (0..profiles.len())
+            .filter(|&i| {
+                let profile = &profiles[i];
+                filter.is_empty()
+                    || [&profile.name, &profile.target.host, &profile.target.user]
+                        .iter()
+                        .any(|field| field.to_lowercase().contains(&filter))
+            })
+            .collect();
+        self.sort.arrange(&mut visible, |column, i| {
+            let profile = &profiles[i];
+            let field = match column {
+                0 => &profile.name,
+                1 => &profile.target.host,
+                _ => &profile.target.user,
+            };
+            Key::Text(field.to_lowercase())
+        });
         {
             let mut rows = self.rows.replace(self.controls.list);
-            for (index, profile) in self.profiles.items().iter().enumerate() {
-                if [&profile.name, &profile.target.host, &profile.target.user]
-                    .iter()
-                    .any(|field| field.to_lowercase().contains(&filter))
-                {
-                    rows.push(
-                        index,
-                        Icon::Server,
-                        &[
-                            &profile.name,
-                            &format!("{}:{}", profile.target.host, profile.target.port),
-                            &profile.target.user,
-                        ],
-                    );
-                }
+            for index in visible {
+                let profile = &profiles[index];
+                rows.push(
+                    index,
+                    Icon::Server,
+                    &[
+                        &profile.name,
+                        &format!("{}:{}", profile.target.host, profile.target.port),
+                        &profile.target.user,
+                    ],
+                );
             }
         }
         if let Some(row) = previous.and_then(|index| self.rows.find(index)) {
