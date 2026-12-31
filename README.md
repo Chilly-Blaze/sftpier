@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 ## 第一次连接
 
-在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **448 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
+在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **446 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
 
 1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
 2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名。选择 **密码** 或 **私钥文件** 登录。私钥文件留空时，轻栈先尝试 SSH 代理，再尝试输入框提示的默认路径。默认在 `%USERPROFILE%\.ssh` 目录下依次查找 `id_rsa`、`id_ed25519`、`id_ecdsa`，选取首个存在的文件。也可点 **浏览…** 指定 OpenSSH 格式的 RSA、Ed25519、ECDSA 私钥或 RSA PEM 私钥（PKCS#1、PKCS#8）。带口令的 OpenSSH 私钥需要先加载到 SSH 代理。
@@ -62,6 +62,8 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 连接成功后，点右上角的 **终端**。窗口默认向右扩展约一半，点终端标题栏的图标可以切到下方或切回右侧。拖动分隔条调整大小。窗口最大化或屏幕空间不足时，两块区域会适应可用空间。
 
 在终端里按住 <kbd>Ctrl</kbd> 滚动鼠标滚轮，或按 <kbd>Ctrl</kbd> 加 <kbd>+</kbd> 或 <kbd>−</kbd> 调整字号。点 **−** 隐藏终端，再次打开可以继续原来的会话。每个窗口只保留一个终端，远程 Shell 异常退出时会自动重启。文件管理连接断开或点 **返回连接** 时，会话结束。
+
+在终端中按 <kbd>Ctrl</kbd> + <kbd>F</kbd> 搜索已保留的输出。按 <kbd>Enter</kbd> 查看下一处，按 <kbd>Shift</kbd> + <kbd>Enter</kbd> 查看上一处，按 <kbd>Esc</kbd> 关闭搜索。
 
 终端最多保留 100,000 行滚动历史。点击终端标题栏的双页图标，可将保留的历史和当前屏幕内容复制为纯文本。拖选文字后单击右键复制选区，未选中文字时单击右键粘贴。
 
@@ -166,6 +168,8 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 ## 构建与运行
 
+开发前可先读[架构与扩展指南](./docs/architecture.md)，了解窗口、会话线程和 SFTP 层如何协作完成一次文件操作，以及如何复用现有的表单、锁和传输逻辑。
+
 <details>
 <summary><strong>从源码构建和打包</strong></summary>
 
@@ -177,6 +181,8 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 ```
 
 运行 `pwsh -NoProfile -File scripts/package.ps1` 可同时生成原生版和压缩版 `target\dist\sftpier.exe`。首次打包会把固定版本的 UPX 下载到 `.work` 并校验 SHA-256。脚本会检查原生版是否包含验收参数、测试标记或本机项目路径，再检查压缩完整性并输出成品大小。
+
+需要分析包体积时，运行 `pwsh -NoProfile -File scripts/package.ps1 -SizeReport`。脚本会额外生成 `.verify/size-report.md` 和 `.verify/size-symbols.csv`，列出两版文件大小、SHA-256、PE 分区及原生代码的符号占用估算。报告仅依赖 Python 标准库。普通打包无需 Python。
 
 打包时使用 `panic=abort`，并在 `.work/package` 下为 ssh2 0.9.7 生成兼容副本，使非 UTF-8 文件名可以正常跳过。发布版静态链接 SSH 库，省去应用从未启用的 SSH 传输层压缩代码。远程 tar 打包传输独立运行。登录签名使用依赖库提供的精简版 Ed25519 和 SHA-512 实现，文件校验保留 SHA-256 硬件加速。
 
@@ -191,27 +197,33 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 
 `scripts/cargo.ps1` 将依赖缓存、构建输出与临时目录限制在项目内。运行基本测试用 `pwsh -NoProfile -File scripts/cargo.ps1 test --locked`。
 
-回环测试需要项目内的 Python 和 Paramiko。准备好依赖后，可用 `pwsh -NoProfile -File scripts/test.ps1` 一次运行完整离线回归，包括打包成功、失败回退、慢速接收、超时和取消。脚本会逐个启动独立的本地服务，退出后清理成功用例的服务目录。
-
-手动截图时，先在单独的终端启动仅监听 `127.0.0.1` 的测试服务。
+回环测试使用项目内的 Python 和 Paramiko。脚本默认从 `.work\python\Scripts\python.exe` 启动解释器，也可用 `-Python` 指定项目内的其他解释器。准备好依赖后，在项目根目录运行以下命令。
 
 ```powershell
-.\.work\python\Scripts\python.exe -B scripts/sftp-fixture.py .work/fixture --jump
+pwsh -NoProfile -File scripts/test.ps1
+pwsh -NoProfile -File scripts/cargo.ps1 build --locked --features verify-ui
+pwsh -NoProfile -File scripts/verify-ui.ps1 -Stage check
 ```
 
-再在项目根目录运行测试和截图脚本。所有截图（含连接页和连通测试）均要求启用 `verify-ui`。验收参数、隔离目录和样例操作仅编入验收版，脚本会在启动前检查程序，默认从 `target\debug\sftpier.exe` 启动这些场景。用 `-View shared` 可验证两个窗口能同时打开同一连接。截图与控件坐标保存在 `.verify`。
+- `test.ps1` 运行体积报告工具测试和 Rust 离线回归。回环服务分别模拟正常传输、打包成功、失败回退、慢速接收、超时和取消。
+- `verify-ui.ps1` 用本机回环服务检查连接、登录、文件操作、编辑回传、监控和终端。它会模拟慢登录，用文件句柄模拟外部编辑器，并把窗口截图与控件树保存到 `.verify`。两套脚本会自动关闭回环服务，成功时清理本次运行的临时目录。
+- 只复查一个场景可用 `pwsh -NoProfile -File scripts/verify-ui.ps1 -Stage check -Views probe-jump`。可选场景见 [capture.ps1](./scripts/capture.ps1) 的 `View` 列表。所有截图均要求 `verify-ui` 构建，脚本启动前会拒绝误传的正式包。
+
+需要逐步调试时，可在单独终端手动启动一个仅监听 `127.0.0.1` 的服务。
 
 ```powershell
-$env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture/port
-$env:SFTPIER_FIXTURE_KEY = "$PWD\.work\fixture\fixture.pem"
-pwsh -NoProfile -File scripts/cargo.ps1 test --locked -- --include-ignored --skip packed_upload_resumes --skip stalled_archive --skip cancelling_sftp_cleanup
-pwsh -NoProfile -File scripts/cargo.ps1 build --locked --features verify-ui
-pwsh -NoProfile -File scripts/capture.ps1 -Stage check
+.\.work\python\Scripts\python.exe -B scripts/sftp-fixture.py .work/fixture-manual --jump --terminal --monitor
+```
+
+在另一个终端指定端口与测试密钥，使用上面构建的验收版单独截图。调试结束后在服务终端按 <kbd>Ctrl</kbd> + <kbd>C</kbd> 退出。
+
+```powershell
+$env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture-manual/port
+$env:SFTPIER_FIXTURE_KEY = "$PWD\.work\fixture-manual\fixture.pem"
+pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View password
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT
 ```
 
-可用 `-View password` 检查密码显示与隐藏，用 `-View probe-key` 测试指定私钥，用 `-View upload` 和 `-View unknown` 检查重名上传与未知文件提示。
-
-使用 `--jump` 启动回环服务后，可用 `-View probe-jump` 验证两跳登录、保存和终端连接，需同时启用 `--terminal`。启动测试服务时加 `--monitor` 可生成主机监控样例。加 `--terminal` 可模拟交互式终端，截图时把 `-View remote` 换成 `-View terminal-right` 或 `-View terminal-bottom`。加 `--tar ok` 或 `--tar fail` 可分别模拟打包成功或中途失败，运行测试前请把 `$env:SFTPIER_FIXTURE_TAR` 设为对应的 `ok` 或 `fail`，默认值为 `off`。
+把 `remote` 换成 `probe-key` 可验证指定私钥，`probe-jump` 检查两跳登录，`shared` 同时打开两个窗口，`upload` 和 `unknown` 分别检查重名上传和未知文件提示。手动调试编辑时，可给 `-View edit` 加上 `-IsolatedEditor -VerifyEdit`，验证回传内容和工作副本清理。启动测试服务时可加 `--tar ok` 或 `--tar fail`，分别模拟归档成功和中途失败。
 
 </details>
