@@ -1,6 +1,6 @@
 //! A drop joins two existing workers. Only the receiver publishes files.
 use super::*;
-use crate::{config::Platform, editor::unique_id, remote::require_leaf};
+use crate::{config::Platform, remote::require_leaf, storage::unique_id};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ssh2::RenameFlags;

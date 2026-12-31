@@ -3,8 +3,9 @@
 use super::{CollisionChoice, Created, Remote, Result, Stop, check_stop, failure, join};
 use crate::{
     config::Platform,
-    editor::{atomic_replace, digest_with_stop, inspect, unique_id},
+    editor::{atomic_replace, digest_with_stop, inspect},
     remote::require_leaf,
+    storage::unique_id,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

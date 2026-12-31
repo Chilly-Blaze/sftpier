@@ -1,5 +1,5 @@
 use crate::{
-    config::{Endpoint, Platform, Profile, atomic_json},
+    config::{Endpoint, Platform, Profile},
     editor::{Editing, Update},
     transfer::{self, Progress, Stop, Transfer},
 };
@@ -100,12 +100,7 @@ pub struct Remote {
     events: Option<Sender<Event>>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum HostPolicy {
-    Remember,
-    RequireKnown,
-    Probe,
-}
+pub(crate) use crate::config::HostPolicy;
 
 /// Check the actual SFTP service without saving a profile or a first-use pin.
 pub fn probe(profile: &Profile, base: &Path) -> Result<()> {
@@ -740,22 +735,8 @@ fn verify_host(session: &Session, endpoint: &str, base: &Path, policy: HostPolic
         .host_key_hash(HashType::Sha256)
         .ok_or_else(|| failure("服务器未提供可校验的主机密钥。"))?;
     let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(hash));
-    let _lock = crate::config::data_lock(base)?;
-    let path = base.join("known-hosts.json");
-    let mut hosts = crate::config::known_hosts(base)?;
-    match hosts.get(endpoint) {
-        Some(expected) if expected != &fingerprint => Err(failure(format!(
-            "服务器主机密钥已变更。连接已中止。\n{endpoint}\n已保存 {expected}\n当前 {fingerprint}"
-        ))),
-        Some(_) => Ok(()),
-        None if matches!(policy, HostPolicy::Probe) => Ok(()),
-        None if matches!(policy, HostPolicy::Remember) => {
-            hosts.insert(endpoint.to_owned(), fingerprint);
-            atomic_json(&path, &hosts)?;
-            Ok(())
-        }
-        None => Err(failure("连接需要已保存的主机密钥。")),
-    }
+    policy.check(base, endpoint, fingerprint)?;
+    Ok(())
 }
 
 pub fn require_leaf(name: &str) -> Result<()> {
@@ -1055,7 +1036,7 @@ mod tests {
         use std::io::{Read, Write};
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".work")
-            .join(crate::editor::unique_id());
+            .join(crate::storage::unique_id());
         fs::create_dir(&base)?;
         let password = || Zeroizing::new("loopback-fixture".to_string());
         let mut profile = Profile::new(
@@ -1119,7 +1100,7 @@ mod tests {
             .find(|(name, _)| name.ends_with("[jump.internal]:2222"))
             .unwrap();
         *pin = "SHA256:changed".into();
-        atomic_json(&base.join("known-hosts.json"), &pins)?;
+        crate::storage::atomic_json(&base.join("known-hosts.json"), &pins)?;
         let err = probe(&profile, &base).unwrap_err().to_string();
         assert!(err.contains("第 2 跳") && err.contains("已变更"));
         fs::remove_dir_all(base)?;
@@ -1131,7 +1112,7 @@ mod tests {
     fn key_login_and_reconnect() -> Result<()> {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".work")
-            .join(crate::editor::unique_id());
+            .join(crate::storage::unique_id());
         fs::create_dir(&base)?;
         let mut profile = Profile::new(
             "密钥".into(),
@@ -1183,7 +1164,7 @@ mod tests {
         use transfer::CollisionChoice::*;
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".work")
-            .join(crate::editor::unique_id());
+            .join(crate::storage::unique_id());
         fs::create_dir(&base)?;
         let profile = Profile::new(
             "test".into(),
@@ -1196,7 +1177,7 @@ mod tests {
         )?;
         let mut remote = Remote::connect(&profile, &base)?;
         let other = Remote::connect(&profile, &base)?;
-        let target = join("/", &crate::editor::unique_id());
+        let target = join("/", &crate::storage::unique_id());
         let local = base.join("file");
         fs::write(&local, b"new")?;
         other.sftp.mkdir(Path::new(&target), 0o700)?;

@@ -65,7 +65,7 @@ pub(crate) fn try_remove_directory(
     if !path.starts_with('/') || !path[1..].split('/').all(valid_leaf) {
         return Ok(false);
     }
-    let name = format!(".sftpier-{}.check", crate::editor::unique_id());
+    let name = format!(".sftpier-{}.check", crate::storage::unique_id());
     let marker = join(path, &name);
     let (program, command) = match remote.platform {
         Platform::Linux => (

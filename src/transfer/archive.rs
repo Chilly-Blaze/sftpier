@@ -2,7 +2,7 @@
 //! records (links, extensions, oversized names) return to the regular SFTP plan.
 use super::exec::Exec;
 use super::*;
-use crate::{config::Platform, editor::unique_id, remote::parent};
+use crate::{config::Platform, remote::parent, storage::unique_id};
 use ssh2::RenameFlags;
 use std::{
     collections::BTreeMap,

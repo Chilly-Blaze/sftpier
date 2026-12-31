@@ -750,8 +750,8 @@ mod tests {
     fn delayed_archive() -> Result<(PathBuf, Remote, String)> {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".work")
-            .join(crate::editor::unique_id());
-        let name = format!("backpressure-{}", crate::editor::unique_id());
+            .join(crate::storage::unique_id());
+        let name = format!("backpressure-{}", crate::storage::unique_id());
         let source = base.join(&name);
         fs::create_dir_all(&source)?;
         fs::write(source.join("00"), vec![0x7a; 4 * 1024 * 1024])?;
@@ -777,7 +777,7 @@ mod tests {
         let (base, remote, _) = delayed_archive()?;
         let stage = join(
             "/",
-            &format!(".sftpier-{}.partial", crate::editor::unique_id()),
+            &format!(".sftpier-{}.partial", crate::storage::unique_id()),
         );
         remote.sftp.mkdir(Path::new(&stage), 0o700)?;
         for index in 0..64 {
@@ -834,8 +834,8 @@ mod tests {
         let fast = std::env::var("SFTPIER_FIXTURE_TAR").as_deref() == Ok("ok");
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".work")
-            .join(crate::editor::unique_id());
-        let name = format!("test '项目 {}", crate::editor::unique_id());
+            .join(crate::storage::unique_id());
+        let name = format!("test '项目 {}", crate::storage::unique_id());
         let source = base.join(&name);
         let dest = base.join("download");
         fs::create_dir_all(source.join("nested")).unwrap();
@@ -936,7 +936,7 @@ mod tests {
             assert!(exec::windows_remove_command(path, None).is_none(), "{path}");
         }
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let base = workspace.join(".work").join(crate::editor::unique_id());
+        let base = workspace.join(".work").join(crate::storage::unique_id());
         fs::create_dir_all(&base)?;
         let folder = base.join("项目 [1] O'Neil $test");
         fs::create_dir(&folder)?;

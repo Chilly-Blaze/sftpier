@@ -2,6 +2,7 @@
 
 use crate::{
     remote::{Remote, Result, failure, join, parent},
+    storage::{atomic_json, unique_id},
     transfer::{Stop, local_child, stream},
     win::wide,
 };
@@ -13,8 +14,7 @@ use std::{
     io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -176,7 +176,7 @@ impl Editing {
             let last = revision(&file)?;
             drop(snapshot);
             let recovery = Recovery { remote: path, name };
-            crate::config::atomic_json(&folder.join("recovery.json"), &recovery)?;
+            atomic_json(&folder.join("recovery.json"), &recovery)?;
             let process = opener(&file)?;
             let now = Instant::now();
             Ok(Self {
@@ -417,7 +417,7 @@ impl Editing {
         if let Some(recovery) = recovery {
             self.recovery = recovery;
             self.save = Save::Automatic;
-            crate::config::atomic_json(&self.folder.join("recovery.json"), &self.recovery)?;
+            atomic_json(&self.folder.join("recovery.json"), &self.recovery)?;
         }
         Ok(Update::Saved(self.recovery.name.clone()))
     }
@@ -467,19 +467,6 @@ pub(crate) fn supported(name: &str) -> bool {
                     | "pdf"
             )
         })
-}
-
-pub(crate) fn unique_id() -> String {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!(
-        "{:x}-{stamp:x}-{:x}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )
 }
 
 fn digest(input: impl Read) -> io::Result<Hash> {

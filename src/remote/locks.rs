@@ -144,7 +144,7 @@ mod tests {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(".work").join(
             child
                 .clone()
-                .unwrap_or_else(|| crate::editor::unique_id().into()),
+                .unwrap_or_else(|| crate::storage::unique_id().into()),
         );
         let locks = || Locks {
             base: &base,

@@ -1454,7 +1454,7 @@ impl App {
                 ) else {
                     return;
                 };
-                self.profiles.change(index, Some(profile))
+                self.profiles.save(index, profile)
             }
             DELETE => {
                 let Some(index) = index else {
@@ -1470,7 +1470,7 @@ impl App {
                 {
                     return;
                 }
-                self.profiles.change(Some(index), None)
+                self.profiles.remove(index)
             }
             CONNECT => {
                 if let Some(index) = index
