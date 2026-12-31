@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 ## 第一次连接
 
-在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **446 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
+在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，使用精简标准库打包后约 **374 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
 
 1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
 2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名。选择 **密码** 或 **私钥文件** 登录。私钥文件留空时，轻栈先尝试 SSH 代理，再尝试输入框提示的默认路径。默认在 `%USERPROFILE%\.ssh` 目录下依次查找 `id_rsa`、`id_ed25519`、`id_ecdsa`，选取首个存在的文件。也可点 **浏览…** 指定 OpenSSH 格式的 RSA、Ed25519、ECDSA 私钥或 RSA PEM 私钥（PKCS#1、PKCS#8）。带口令的 OpenSSH 私钥需要先加载到 SSH 代理。
@@ -184,7 +184,21 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 
 需要分析包体积时，运行 `pwsh -NoProfile -File scripts/package.ps1 -SizeReport`。脚本会额外生成 `.verify/size-report.md` 和 `.verify/size-symbols.csv`，列出两版文件大小、SHA-256、PE 分区及原生代码的符号占用估算。报告仅依赖 Python 标准库。普通打包无需 Python。
 
-打包时使用 `panic=abort`，并在 `.work/package` 下为 ssh2 0.9.7 生成兼容副本，使非 UTF-8 文件名可以正常跳过。发布版静态链接 SSH 库，省去应用从未启用的 SSH 传输层压缩代码。远程 tar 打包传输独立运行。登录签名使用依赖库提供的精简版 Ed25519 和 SHA-512 实现，文件校验保留 SHA-256 硬件加速。
+默认打包使用稳定版 Rust 和 `panic=abort`。需要更小的单文件时，加上 `-Compact`。此模式用固定版本的 nightly 从源码重编标准库，选择按体积优化的算法。遇到程序内部 panic 时直接终止，不再格式化 panic 信息和堆栈。连接失败、文件冲突等常规错误依然显示。两个模式使用相同的成品路径，后一次打包会替换前一次的输出。
+
+在已安装 rustup 的 PowerShell 会话中执行以下命令。环境变量只作用于当前会话，nightly 工具链和源码都保存在项目内。首次准备需要联网，后续可跳过安装命令。
+
+```powershell
+$env:RUSTUP_HOME = Join-Path $PWD '.work/rustup'
+$env:CARGO_HOME = Join-Path $PWD '.cargo-home'
+$env:TEMP = Join-Path $PWD '.work/tmp'
+$env:TMP = $env:TEMP
+[void][IO.Directory]::CreateDirectory($env:TEMP)
+rustup toolchain install nightly-2026-12-31-x86_64-pc-windows-msvc --profile minimal --component rust-src --no-self-update
+pwsh -NoProfile -File scripts/package.ps1 -Compact
+```
+
+两种打包模式都会在 `.work/package` 下为 ssh2 0.9.7 生成兼容副本，使非 UTF-8 文件名可以正常跳过。发布版静态链接 SSH 库，省去应用从未启用的 SSH 传输层压缩代码。远程 tar 打包传输独立运行。登录签名使用依赖库提供的精简版 Ed25519 和 SHA-512 实现，文件校验保留 SHA-256 硬件加速。
 
 打包后运行 `pwsh -NoProfile -File scripts/smoke.ps1` 可验证两种成品均能启动、创建连接列表并正常退出。此检查只读当前配置，发现程序旁有可能触发迁移的旧数据目录时会停止。
 

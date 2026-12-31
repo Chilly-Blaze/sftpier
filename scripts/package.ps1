@@ -1,7 +1,8 @@
 #requires -Version 7.0
 param(
     [switch]$SizeReport,
-    [string]$Python = "$PSScriptRoot/../.work/python/Scripts/python.exe"
+    [string]$Python = "$PSScriptRoot/../.work/python/Scripts/python.exe",
+    [switch]$Compact
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -11,12 +12,16 @@ $env:TMP = $env:TEMP
 
 $cargo = Join-Path $PSScriptRoot 'cargo.ps1'
 $target = 'x86_64-pc-windows-msvc'
+$toolchain = @()
+if ($Compact) {
+    $toolchain = @("+nightly-2026-12-31-$target")
+}
 
 function Get-SshOverride {
     # ssh2 0.9.7 unwraps non-UTF-8 paths on Windows. Before using panic=abort,
     # handle invalid bytes in a package-local copy. An empty path is
     # rejected by browse and counted as a skipped entry by entries_checked.
-    $metadata = & pwsh -NoProfile -File $cargo metadata --format-version 1 --filter-platform $target --locked
+    $metadata = & pwsh -NoProfile -File $cargo @toolchain metadata --format-version 1 --filter-platform $target --locked
     if ($LASTEXITCODE) { throw 'Cargo metadata failed.' }
     $ssh = ($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'ssh2'
     if ($ssh.version -ne '0.9.7') { throw 'Review Windows path decoding before packaging this ssh2 version.' }
@@ -52,12 +57,20 @@ function Build-ReleaseBinary([string]$Override, [string]$LinkMap) {
     $previous = $env:CFLAGS_x86_64_pc_windows_msvc
     try {
         $env:CFLAGS_x86_64_pc_windows_msvc = "$previous /O1 /Os /Gy /GF /ULIBSSH2_HAVE_ZLIB"
-        $build = @('build', '--release', '--locked', '--config', "paths=['$Override']", '--config', "profile.release.panic='abort'")
+        $build = @('build', '--release', '--locked', '--config', "paths=['$Override']")
+        if ($Compact) {
+            # Recompile std without backtrace formatting or unwinding. Keep
+            # normal Result diagnostics and the same ssh2 path handling.
+            $build += '-Zbuild-std=std,panic_abort', '-Zbuild-std-features=optimize_for_size'
+            $build += '-Zpanic-immediate-abort', '--config', "profile.release.panic='immediate-abort'"
+        } else {
+            $build += '--config', "profile.release.panic='abort'"
+        }
         if ($LinkMap) {
             $build[0] = 'rustc'
             $build += '--', '-C', "link-arg=/MAP:$LinkMap"
         }
-        & pwsh -NoProfile -File $cargo @build
+        & pwsh -NoProfile -File $cargo @toolchain @build
         if ($LASTEXITCODE) { throw 'Release build failed.' }
     } finally {
         $env:CFLAGS_x86_64_pc_windows_msvc = $previous
