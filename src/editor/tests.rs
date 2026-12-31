@@ -29,9 +29,9 @@ fn unknown_files_keep_their_suffix_and_upload_changes() -> Result<()> {
             Ok(EditorProcess(0))
         })?;
         fs::write(&edit.file, b"edited")?;
-        assert!(matches!(edit.poll(&mut a), Update::Waiting));
+        assert!(edit.poll(&mut a).is_none());
         edit.watch.settle();
-        assert!(matches!(edit.poll(&mut a), Update::Saved(_)));
+        assert!(matches!(edit.poll(&mut a), Some(Update::Saved(_))));
         assert_eq!(
             digest(b.sftp.open(Path::new(&path))?)?,
             Hash::from(Sha256::digest(b"edited"))
@@ -68,14 +68,14 @@ fn concurrent_saves_publish_one_version_and_keep_the_other_copy() -> Result<()> 
                 Ok(EditorProcess(0))
             })?;
         fs::write(&edit.file, bytes)?;
-        assert!(matches!(edit.poll(remote), Update::Waiting));
+        assert!(edit.poll(remote).is_none());
         edit.watch.settle();
         Ok(edit)
     };
     let mut first = prepare(&mut a, b"111")?;
     let mut second = prepare(&mut b, b"222")?;
     let guard = a.locks()?.tree(&path).lock()?;
-    assert!(matches!(second.poll(&mut b), Update::Waiting));
+    assert!(second.poll(&mut b).is_none());
     drop(guard);
 
     let barrier = std::sync::Barrier::new(2);
@@ -83,10 +83,10 @@ fn concurrent_saves_publish_one_version_and_keep_the_other_copy() -> Result<()> 
         barrier.wait();
         for _ in 0..100 {
             match edit.poll(remote) {
-                Update::Waiting => std::thread::sleep(Duration::from_millis(20)),
-                Update::Saved(_) => return true,
-                Update::Conflict(_, true) => return false,
-                Update::Failed(e) => panic!("{e}"),
+                None => std::thread::sleep(Duration::from_millis(20)),
+                Some(Update::Saved(_)) => return true,
+                Some(Update::Conflict(_, true)) => return false,
+                Some(Update::Failed(e)) => panic!("{e}"),
                 _ => panic!("unexpected edit state"),
             }
         }
@@ -107,8 +107,11 @@ fn concurrent_saves_publish_one_version_and_keep_the_other_copy() -> Result<()> 
         digest(a.sftp.open(Path::new(&path))?)?,
         Hash::from(Sha256::digest(saved))
     );
-    let loser = if one { &second } else { &first };
-    assert_eq!(fs::read(&loser.file)?, pending);
+    let loser = if one { second } else { first };
+    let Update::Kept(path) = loser.keep() else {
+        panic!("Expected a preserved local copy")
+    };
+    assert_eq!(fs::read(path)?, pending);
     assert_eq!(a.entries(&dir)?.0.len(), 1);
     a.delete_tree(&dir, 0)?;
     fs::remove_dir_all(base)?;
@@ -135,26 +138,29 @@ fn edited_content_is_uploaded_conflicts_are_preserved_and_read_only_is_cleaned()
         .disconnect(None, "test idle edit", None)
         .unwrap();
     fs::write(&edit.file, b"two").unwrap();
-    assert!(matches!(edit.poll(&mut remote), Update::Waiting));
+    assert!(edit.poll(&mut remote).is_none());
     edit.watch.settle();
-    assert!(matches!(edit.poll(&mut remote), Update::Saved(_)));
+    assert!(matches!(edit.poll(&mut remote), Some(Update::Saved(_))));
     assert_eq!(
         digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
         Hash::from(Sha256::digest(b"two"))
     );
     edit.finish();
-    assert!(matches!(edit.poll(&mut remote), Update::Waiting));
+    assert!(edit.poll(&mut remote).is_none());
     edit.watch.settle();
-    assert!(matches!(edit.poll(&mut remote), Update::Finished(_)));
+    assert!(matches!(edit.poll(&mut remote), Some(Update::Finished(_))));
     assert!(!edit.file.exists());
     let mut viewer = Editing::open_with(&remote, &base, target.clone(), name.clone(), |_, _| {
         Ok(EditorProcess(0))
     })
     .unwrap();
     viewer.finish();
-    assert!(matches!(viewer.poll(&mut remote), Update::Waiting));
+    assert!(viewer.poll(&mut remote).is_none());
     viewer.watch.settle();
-    assert!(matches!(viewer.poll(&mut remote), Update::Finished(_)));
+    assert!(matches!(
+        viewer.poll(&mut remote),
+        Some(Update::Finished(_))
+    ));
     assert_eq!(
         digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
         Hash::from(Sha256::digest(b"two"))
@@ -167,13 +173,13 @@ fn edited_content_is_uploaded_conflicts_are_preserved_and_read_only_is_cleaned()
     outside.write_all(b"outside").unwrap();
     outside.close().unwrap();
     fs::write(&conflict.file, b"local").unwrap();
-    assert!(matches!(conflict.poll(&mut remote), Update::Waiting));
+    assert!(conflict.poll(&mut remote).is_none());
     conflict.watch.settle();
     assert!(matches!(
         conflict.poll(&mut remote),
-        Update::Conflict(_, true)
+        Some(Update::Conflict(_, true))
     ));
-    assert!(matches!(conflict.poll(&mut remote), Update::Waiting));
+    assert!(conflict.poll(&mut remote).is_none());
     assert_eq!(fs::read(&conflict.file).unwrap(), b"local");
     assert_eq!(
         digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
@@ -186,10 +192,10 @@ fn edited_content_is_uploaded_conflicts_are_preserved_and_read_only_is_cleaned()
     conflict.resolve(None);
     assert!(matches!(
         conflict.poll(&mut remote),
-        Update::Conflict(_, true)
+        Some(Update::Conflict(_, true))
     ));
     conflict.resolve(None);
-    assert!(matches!(conflict.poll(&mut remote), Update::Saved(_)));
+    assert!(matches!(conflict.poll(&mut remote), Some(Update::Saved(_))));
     let mut stamp = remote.sftp.lstat(Path::new(&target)).unwrap();
     stamp.mtime = stamp.mtime.map(|t| t - 60);
     stamp.size = None;
@@ -198,15 +204,15 @@ fn edited_content_is_uploaded_conflicts_are_preserved_and_read_only_is_cleaned()
     stamp.gid = None;
     remote.sftp.setstat(Path::new(&target), stamp).unwrap();
     fs::write(&conflict.file, b"new version").unwrap();
-    assert!(matches!(conflict.poll(&mut remote), Update::Waiting));
+    assert!(conflict.poll(&mut remote).is_none());
     conflict.watch.settle();
     assert!(matches!(
         conflict.poll(&mut remote),
-        Update::Conflict(_, true)
+        Some(Update::Conflict(_, true))
     ));
     let copy = format!("copy-{}.txt", std::process::id());
     conflict.resolve(Some(copy.clone()));
-    assert!(matches!(conflict.poll(&mut remote), Update::Saved(n) if n == copy));
+    assert!(matches!(conflict.poll(&mut remote), Some(Update::Saved(n)) if n == copy));
     assert_eq!(
         digest(remote.sftp.open(Path::new(&target)).unwrap()).unwrap(),
         Hash::from(Sha256::digest(b"local"))

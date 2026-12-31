@@ -60,8 +60,10 @@ pub struct Editing {
     last_error: String,
 }
 
+/// Only observable transitions cross the worker channel. A poll without
+/// changes, including a busy writer lock, produces no update.
 pub enum Update {
-    Waiting,
+    Kept(String),
     Saved(String),
     Conflict(String, bool),
     Failed(String),
@@ -113,8 +115,8 @@ impl Editing {
         })
     }
 
-    pub fn location(&self) -> String {
-        self.file.display().to_string()
+    pub fn keep(self) -> Update {
+        Update::Kept(self.file.display().to_string())
     }
 
     pub fn finish(&mut self) {
@@ -135,33 +137,33 @@ impl Editing {
         Update::Conflict(self.recovery.name.clone(), observed != Version::Other)
     }
 
-    pub fn poll(&mut self, remote: &mut Remote) -> Update {
+    pub fn poll(&mut self, remote: &mut Remote) -> Option<Update> {
         match self.step(remote) {
             Ok(update) => update,
             Err(e) => {
                 self.retry_at = Instant::now() + Duration::from_secs(2);
                 let message = format!("{} · 本地副本：{}", e, self.file.display());
                 if self.last_error == message {
-                    return Update::Waiting;
+                    return None;
                 }
                 self.last_error.clone_from(&message);
-                Update::Failed(message)
+                Some(Update::Failed(message))
             }
         }
     }
 
-    fn step(&mut self, remote: &mut Remote) -> Result<Update> {
+    fn step(&mut self, remote: &mut Remote) -> Result<Option<Update>> {
         let now = Instant::now();
         if now < self.retry_at || matches!(self.save, Save::Pending(_)) {
-            return Ok(Update::Waiting);
+            return Ok(None);
         }
 
         match self.watch.observe(&self.file)? {
-            Observation::Waiting => Ok(Update::Waiting),
+            Observation::Waiting => Ok(None),
             Observation::Changed(revision) => {
                 remote.ensure_connected()?;
                 let outcome = self.upload(remote, revision)?;
-                if matches!(outcome, Update::Saved(_)) {
+                if matches!(outcome, Some(Update::Saved(_))) {
                     self.save = Save::Automatic;
                     self.watch.accept(revision);
                     self.last_error.clear();
@@ -170,11 +172,11 @@ impl Editing {
             }
             Observation::Unchanged => {
                 self.save = Save::Automatic;
-                Ok(Update::Waiting)
+                Ok(None)
             }
             Observation::Closed => {
                 self.clean()?;
-                Ok(Update::Finished(self.recovery.name.clone()))
+                Ok(Some(Update::Finished(self.recovery.name.clone())))
             }
         }
     }

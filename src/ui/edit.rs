@@ -1,10 +1,11 @@
 //! UI for working-copy monitoring. The editor and its files belong to the worker.
 use super::App;
 use crate::{
-    dialog, editor,
+    dialog,
+    editor::{self, Update},
     transfer::CollisionChoice,
     win::*,
-    worker::{Command, EditEvent, Request},
+    worker::{Command, Request},
 };
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
@@ -63,9 +64,9 @@ impl App {
         self.edit = Some(edit);
     }
 
-    pub(super) unsafe fn edit_event(&mut self, hwnd: HWND, event: EditEvent) {
+    pub(super) unsafe fn edit_event(&mut self, hwnd: HWND, event: Update) {
         match event {
-            EditEvent::Conflict(name, overwrite) => {
+            Update::Conflict(name, overwrite) => {
                 let reply = match dialog::collision(hwnd, &name, overwrite, dialog::Collision::Edit)
                 {
                     CollisionChoice::Rename(name) => Command::ResolveEdit(Some(name)),
@@ -74,18 +75,16 @@ impl App {
                 };
                 self.send_edit(reply);
             }
-            EditEvent::Saved(name) => {
-                self.edit_status(EditStatus::Saved(format!("已回传 · {name}")))
-            }
-            EditEvent::Failed(message) => {
+            Update::Saved(name) => self.edit_status(EditStatus::Saved(format!("已回传 · {name}"))),
+            Update::Failed(message) => {
                 self.edit_status(EditStatus::Failed(message.clone()));
                 error(hwnd, &message);
             }
-            EditEvent::Finished(name) => {
+            Update::Finished(name) => {
                 self.edit_closed(hwnd);
                 self.status(&format!("编辑结束 · 已清理 {name}"), STATUS_TEXT_SUCCESS);
             }
-            EditEvent::Kept(path) => {
+            Update::Kept(path) => {
                 self.edit_closed(hwnd);
                 self.status("已结束监视，保留本地副本。", MUTED);
                 MessageBoxW(

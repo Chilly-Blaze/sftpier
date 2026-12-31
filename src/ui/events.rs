@@ -3,6 +3,7 @@
 use super::{Activity, App};
 use crate::{
     dialog,
+    remote::Notice,
     transfer::{FailureKind, Stop},
     win::*,
     worker::{Command, Completion, Event, Request},
@@ -55,8 +56,8 @@ impl App {
             Event::Completed(result) => self.completed(hwnd, result),
             Event::Edit(event) => self.edit_event(hwnd, event),
             Event::Progress(progress) => self.progress(progress),
-            Event::Deleting(message) => self.status(&message, MUTED),
-            Event::Connection(connected) => {
+            Event::Remote(Notice::Deleting(message)) => self.status(&message, MUTED),
+            Event::Remote(Notice::Connection(connected)) => {
                 self.terminal.set_connected(hwnd, connected);
                 self.layout(hwnd);
                 self.directory_status();

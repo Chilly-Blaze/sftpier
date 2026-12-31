@@ -15,7 +15,7 @@ enum Publication {
 }
 
 impl Editing {
-    pub(super) fn upload(&mut self, remote: &Remote, current: Revision) -> Result<Update> {
+    pub(super) fn upload(&mut self, remote: &Remote, current: Revision) -> Result<Option<Update>> {
         let source = &self.recovery.remote;
         let directory = parent(source, remote.platform);
         let temp = join(directory, &format!(".sftpier-{}.pending", unique_id()));
@@ -28,7 +28,7 @@ impl Editing {
             locks.tree(source);
         }
         let Some(_lock) = locks.try_lock()? else {
-            return Ok(Update::Waiting);
+            return Ok(None);
         };
 
         let stat = remote.inspect(source)?;
@@ -42,10 +42,14 @@ impl Editing {
                 }
                 Version::Missing
             }
-            Save::Pending(_) => return Ok(Update::Waiting),
+            Save::Pending(_) => return Ok(None),
         };
         if !matches!(self.save, Save::As(_)) && !expected.matches_metadata(stat.as_ref()) {
-            return Ok(self.conflict(remote.version(source, stat.as_ref(), &|| Ok(()))?));
+            return Ok(Some(self.conflict(remote.version(
+                source,
+                stat.as_ref(),
+                &|| Ok(()),
+            )?)));
         }
 
         let mode = stat
@@ -61,7 +65,7 @@ impl Editing {
             let _ = remote.sftp.unlink(Path::new(&temp));
         }
         match result? {
-            Publication::Conflict(observed) => Ok(self.conflict(observed)),
+            Publication::Conflict(observed) => Ok(Some(self.conflict(observed))),
             Publication::Saved(stamp, recovery) => {
                 self.stamp = stamp;
                 if let Some(recovery) = recovery {
@@ -69,7 +73,7 @@ impl Editing {
                     self.save = Save::Automatic;
                     self.recovery.write(&self.folder)?;
                 }
-                Ok(Update::Saved(self.recovery.name.clone()))
+                Ok(Some(Update::Saved(self.recovery.name.clone())))
             }
         }
     }
