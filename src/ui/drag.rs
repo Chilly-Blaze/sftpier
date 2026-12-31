@@ -2,7 +2,7 @@
 //! across DoDragDrop, message dispatch, or a synchronous repaint.
 use super::{App, rows::hit_row};
 use crate::{
-    drop_target::{self, Staged},
+    drop_target::{self, Event, Payload, Staged},
     remote,
     transfer::Transfer,
     win::*,
@@ -64,50 +64,56 @@ impl Drag {
     }
 }
 
+/// The target is registered on the owner thread and revoked in WM_DESTROY.
+pub(super) unsafe fn on_event(hwnd: HWND, event: Event) -> bool {
+    let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+    let Some(cell) = data.as_ref() else {
+        return false;
+    };
+    let Ok(mut app) = cell.try_borrow_mut() else {
+        return false;
+    };
+    app.drop_event(hwnd, event)
+}
+
 impl App {
     unsafe fn folder_at(&self, point: POINT) -> Option<usize> {
         hit_row(self.controls.list, point)
             .filter(|i| self.entry(*i).is_some_and(remote::Entry::dir))
     }
 
-    pub(super) unsafe fn drop_message(&mut self, hwnd: HWND, msg: u32, lp: LPARAM) -> LRESULT {
-        if msg == drop_target::LEAVE {
-            self.show_target(hwnd, Target::Outside);
-            return 0;
-        }
-        if self.activity.busy() || self.drag.outgoing() || lp == 0 {
-            return 0;
-        }
-        let Some(dir) = &self.directory else { return 0 };
-        match msg {
-            drop_target::DRAG => {
-                let point = *(lp as *const POINT);
+    unsafe fn drop_event(&mut self, hwnd: HWND, event: Event) -> bool {
+        match event {
+            Event::Leave => {
+                self.show_target(hwnd, Target::Outside);
+                false
+            }
+            _ if self.activity.busy() || self.drag.outgoing() || self.directory.is_none() => false,
+            Event::Over(point) => {
                 let target = self
                     .folder_at(point)
                     .map_or(Target::Current, Target::Folder);
                 self.show_target(hwnd, target);
-                1
+                true
             }
-            drop_target::DROP => {
-                let drop = &mut *(lp as *mut drop_target::Files);
+            Event::Drop { point, payload } => {
+                let Some(dir) = &self.directory else {
+                    return false;
+                };
                 let target = self
-                    .folder_at(drop.point)
+                    .folder_at(point)
                     .and_then(|i| self.entry(i))
                     .map_or_else(
                         || dir.path.clone(),
                         |entry| remote::join(&dir.path, &entry.name),
                     );
-                let transfer = match drop.peer.take() {
-                    Some(pipe) => Transfer::Receive { pipe, target },
-                    None => Transfer::Upload {
-                        paths: std::mem::take(&mut drop.paths),
-                        target,
-                    },
+                let transfer = match payload {
+                    Payload::Peer(pipe) => Transfer::Receive { pipe, target },
+                    Payload::Paths(paths) => Transfer::Upload { paths, target },
                 };
                 self.launch_transfer(hwnd, transfer);
-                self.activity.busy() as isize
+                self.activity.busy()
             }
-            _ => 0,
         }
     }
 
@@ -156,7 +162,7 @@ pub(super) unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
     let result = drop_target::drag_files(hwnd, move || {
         let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
         let cell = data.as_ref()?;
-        let staged = match Staged::create(&base, &entries) {
+        let staged = match Staged::create(&base, entries.iter().map(|entry| entry.name.as_str())) {
             Ok(staged) => staged,
             Err(e) => {
                 let mut app = cell.borrow_mut();
@@ -170,9 +176,9 @@ pub(super) unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
             app.launch_transfer(
                 hwnd,
                 Transfer::Download {
-                    entries: entries.clone(),
-                    source: source.clone(),
-                    target: staged.folder.clone(),
+                    entries,
+                    source,
+                    target: staged.folder().to_path_buf(),
                 },
             );
             if !app.activity.busy() {
@@ -229,21 +235,20 @@ unsafe fn await_staging(hwnd: HWND, cell: &RefCell<App>, staged: Staged) -> Opti
             null_mut(),
             RDW_UPDATENOW | RDW_ALLCHILDREN,
         );
-        let app = cell.borrow();
-        if app.drag.closing() {
-            return None;
-        }
-        if !app.activity.busy() {
-            return (app.drag.outgoing == Outgoing::Ready
-                && staged.files.iter().all(|file| file.exists()))
-            .then_some(staged);
-        }
-        drop(app);
-        if GetAsyncKeyState(VK_ESCAPE as i32) < 0
-            && let Some(stop) = cell.borrow().activity.stop()
         {
-            stop.force();
-            return None;
+            let mut app = cell.borrow_mut();
+            // Keep ownership until the worker releases its files. Escape and
+            // WM_CLOSE request a stop, they do not complete the download.
+            if !app.activity.busy() {
+                return (app.drag.outgoing == Outgoing::Ready && staged.ready()).then_some(staged);
+            }
+            if GetAsyncKeyState(VK_ESCAPE as i32) < 0
+                && let Some(stop) = app.activity.stop()
+                && !stop.forced()
+            {
+                stop.force();
+                app.drag.failed();
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }

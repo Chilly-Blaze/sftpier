@@ -83,7 +83,7 @@ fn choose_application(path: &Path) -> Result<EditorProcess> {
         oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
         ..Default::default()
     };
-    let _ole = unsafe { crate::drop_target::Ole::init()? };
+    let _ole = unsafe { crate::win::Ole::init()? };
     let hr = unsafe { SHOpenWithDialog(std::ptr::null_mut(), &info) };
     match hr {
         S_OK => Ok(EditorProcess(0)),
@@ -105,7 +105,7 @@ fn open_default(path: &Path) -> Result<EditorProcess> {
         .collect();
     let verb = wide("open");
     unsafe {
-        let _ole = crate::drop_target::Ole::init()?;
+        let _ole = crate::win::Ole::init()?;
         let mut launch = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,

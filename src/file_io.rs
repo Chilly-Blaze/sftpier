@@ -1,4 +1,7 @@
 //! One bounded I/O loop for normal copies, file snapshots and editor write-back.
+mod staging;
+pub(crate) use staging::{remove_local_file, remove_staging};
+
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 

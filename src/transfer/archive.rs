@@ -4,13 +4,13 @@ mod ustar;
 use super::{
     Phase, Progress, Reporter, Stop,
     cleanup::clean_remote,
-    local::{mode, remove_staging, set_windows_attributes, timestamp},
+    local::{mode, set_windows_attributes, timestamp},
     plan::Item,
 };
 use crate::remote::{command::quoted, exec::Exec};
 use crate::{
     config::Platform,
-    file_io::CHUNK,
+    file_io::{CHUNK, remove_staging},
     remote::{Remote, Result, failure, join, parent},
     storage::unique_id,
 };

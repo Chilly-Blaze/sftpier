@@ -1,7 +1,7 @@
 //! Win32 ownership and message dispatch. Nested dialog loops may repaint
 //! controls but cannot dispatch a second command or destroy a borrowed App.
 use super::{App, Startup, drag, ids::*, paint};
-use crate::{dialog, drop_target, terminal, win::*};
+use crate::{dialog, terminal, win::*};
 use std::{cell::RefCell, io, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -95,9 +95,6 @@ unsafe fn dispatch(
             app.tick_progress();
             let list = app.controls.list;
             app.rows.tick(list);
-        }
-        drop_target::DRAG | drop_target::LEAVE | drop_target::DROP => {
-            return Some(app.drop_message(hwnd, msg, lp));
         }
         WM_CONTEXTMENU if wp as HWND == app.controls.list => app.context_menu(hwnd, lp),
         WM_NOTIFY if lp != 0 => return app.notify(hwnd, lp),
@@ -247,7 +244,7 @@ unsafe fn shortcut(hwnd: HWND, msg: &MSG) -> bool {
 
 pub fn run() -> io::Result<()> {
     unsafe {
-        let _ole = drop_target::Ole::init()?;
+        let _ole = Ole::init()?;
         let controls = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_PROGRESS_CLASS,

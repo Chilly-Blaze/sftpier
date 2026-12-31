@@ -126,7 +126,7 @@ impl Controls {
         );
         let remote_buttons = toolbar(hwnd, &REMOTE_BUTTONS, false);
         let progress_bar = child(hwnd, "STATIC", "", SS_OWNERDRAW, 0, PROGRESS);
-        let registration = drop_target::Registration::register(list, hwnd);
+        let registration = drop_target::Registration::register(list, hwnd, super::drag::on_event);
         if let Err(e) = &registration {
             error(hwnd, &format!("无法注册文件拖放：{e}"));
         }

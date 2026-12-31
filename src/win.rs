@@ -1,5 +1,9 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
+pub(crate) mod memory;
+mod shell;
+pub(crate) use shell::{Ole, choose_file, select_folder};
+
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::*,
@@ -377,25 +381,4 @@ pub unsafe fn register(name: &str, proc: WNDPROC) -> std::io::Result<()> {
     } else {
         Ok(())
     }
-}
-
-pub unsafe fn choose_file(hwnd: HWND, title: &str) -> Option<std::path::PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
-    use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let mut path = vec![0; 32768];
-    let title = wide(title);
-    let mut picker = OPENFILENAMEW {
-        lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
-        lpstrFile: path.as_mut_ptr(),
-        nMaxFile: path.len() as u32,
-        lpstrTitle: title.as_ptr(),
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
-        ..Default::default()
-    };
-    if GetOpenFileNameW(&mut picker) == 0 {
-        return None;
-    }
-    let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
-    Some(PathBuf::from(OsString::from_wide(&path[..end])))
 }

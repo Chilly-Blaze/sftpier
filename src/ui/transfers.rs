@@ -2,7 +2,6 @@
 //! completed bar can fade after the worker has already accepted new work.
 use super::{App, ids::*, transfer_status};
 use crate::{
-    drop_target,
     remote::Directory,
     transfer::{Progress, Stop, Transfer},
     win::*,
@@ -159,7 +158,7 @@ impl App {
             if entries.is_empty() {
                 return;
             }
-            drop_target::select_folder(hwnd).map(|target| Transfer::Download {
+            select_folder(hwnd).map(|target| Transfer::Download {
                 entries,
                 target,
                 source: dir.path.clone(),

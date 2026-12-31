@@ -14,7 +14,6 @@ mod upload;
 
 pub(crate) use crate::remote::control::Stop;
 pub(crate) use failure::{FailureKind, classify};
-pub(crate) use local::remove_staging;
 pub(crate) use progress::{Phase, Progress, Route};
 
 use crate::remote::{Entry, Remote, Result};

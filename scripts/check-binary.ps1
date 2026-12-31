@@ -21,7 +21,7 @@ if ($Verification) {
 $root = Split-Path $PSScriptRoot -Parent
 $forbidden = $markers + @(
     'SftPier-verify-edit', 'edit-isolated', 'SFTPIER_TEST_IDLE_MS', 'SFTPIER_LOCK_TEST_CHILD',
-    'SFTPIER_FIXTURE_', $root, $root.Replace('\', '/')
+    'SFTPIER_PIPE_TEST_CHILD', 'SftPier.Test.Drop', 'SFTPIER_FIXTURE_', $root, $root.Replace('\', '/')
 )
 foreach ($marker in $forbidden) {
     foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {

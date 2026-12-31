@@ -1,4 +1,4 @@
-//! Names, metadata and staging rules for the local Windows filesystem.
+//! Timestamps and permissions for the local Windows filesystem.
 use crate::remote::Result;
 use ssh2::FileStat;
 use std::{
@@ -54,32 +54,4 @@ pub(super) fn set_windows_attributes(path: &Path, stat: &FileStat) -> Result<()>
         file.set_permissions(permissions)?;
     }
     Ok(())
-}
-
-// This module targets Windows, where clearing FILE_ATTRIBUTE_READONLY leaves the ACL intact.
-#[allow(clippy::permissions_set_readonly_false)]
-pub(super) fn remove_local_file(path: &Path) -> io::Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
-    if permissions.readonly() {
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions)?;
-    }
-    fs::remove_file(path)
-}
-
-pub fn remove_staging(path: &Path) {
-    if fs::remove_dir_all(path).is_ok() {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let child = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                remove_staging(&child);
-            } else {
-                let _ = remove_local_file(&child);
-            }
-        }
-        let _ = fs::remove_dir(path);
-    }
 }

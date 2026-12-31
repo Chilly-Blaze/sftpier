@@ -1,9 +1,10 @@
 //! Bounded rollback. Only remove paths created exclusively by this transfer.
 //! Preserve the original failure even if a remote cleanup also fails.
-use super::{Reporter, Stop, local::remove_local_file, plan::Item};
+use super::{Reporter, Stop, plan::Item};
 use crate::remote::{command, exec::Exec};
 use crate::{
     config::Platform,
+    file_io::remove_local_file,
     remote::{Remote, Result, failure},
 };
 use std::{
