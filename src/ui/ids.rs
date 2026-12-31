@@ -28,6 +28,7 @@ pub(super) const FORCE_TRANSFER: u16 = 125;
 pub(super) const TRANSFER_DETAIL: u16 = 126;
 pub(super) const COPY_ABSOLUTE: u16 = 127;
 pub(super) const COPY_NAME: u16 = 128;
+pub(super) const CREATE_FOLDER: u16 = 129;
 pub(super) const MONITOR: u16 = 130;
 pub(super) const FIND: u16 = 131;
 pub(super) const FILTER: u16 = 132;

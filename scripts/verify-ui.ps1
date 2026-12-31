@@ -38,5 +38,7 @@ function Invoke-Scenes([string[]]$Scenes, [string]$Options) {
 # Force the directory to become ready after the initial animation. The
 # create-file command must wait for SFTP even if monitoring is unavailable.
 $slow = 'remote-new', 'monitor-unavailable'
+$long = 'folder'
 Invoke-Scenes ($Views | Where-Object { $_ -in $slow }) '--login-delay 1.2'
-Invoke-Scenes ($Views | Where-Object { $_ -notin $slow }) '--terminal --monitor --jump'
+Invoke-Scenes ($Views | Where-Object { $_ -eq $long }) '--long-list --monitor'
+Invoke-Scenes ($Views | Where-Object { $_ -notin $slow -and $_ -ne $long }) '--terminal --monitor --jump'

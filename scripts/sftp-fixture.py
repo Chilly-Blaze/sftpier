@@ -331,6 +331,7 @@ def main():
     parser.add_argument("--login-delay", type=float, default=0, help="delay password authentication")
     parser.add_argument("--jump", action="store_true", help="forward synthetic hosts to this fixture only")
     parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
+    parser.add_argument("--long-list", action="store_true", help="populate a scrollable directory")
     parser.add_argument("--terminal", action="store_true", help="serve a synthetic interactive PTY")
     parser.add_argument("--tar", choices=["ok", "fail"], help="simulate tar streaming or partial failure")
     parser.add_argument("--tar-pause", type=float, default=0, help="pause before unpacking")
@@ -347,6 +348,9 @@ def main():
     (root / "settings.json").write_text('{"test": true}\n', encoding="utf-8")
     (root / "report.csv").write_text("item,amount\nOne,1\n", encoding="utf-8")
     (root / "archive.bin").write_bytes(bytes(range(256)) * 64)
+    if options.long_list:
+        for i in range(60):
+            (root / f"数据表-{i:02}.csv").write_bytes(b"row\n" * i)
     rsa = paramiko.RSAKey.generate(2048)
     rsa.write_private_key_file(str(options.base / "fixture.pem"))
     (options.base / "pkcs8.pem").write_bytes(rsa.key.private_bytes(

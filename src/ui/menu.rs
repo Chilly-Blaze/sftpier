@@ -1,5 +1,9 @@
 //! Selection-aware context menu. Both mouse and keyboard use visible rows.
-use super::{App, EditStatus, ids::*, rows::hit_row};
+use super::{
+    App, EditStatus,
+    ids::*,
+    rows::{hit_row, row_bounds},
+};
 use crate::win::{scale, select, selected, wide};
 use windows_sys::Win32::{
     Foundation::*,
@@ -28,14 +32,10 @@ impl App {
         let mut y = ((lp >> 16) as u16 as i16) as i32;
         let keyboard = x == -1 && y == -1;
         if keyboard {
-            let mut bounds = RECT::default();
-            if let Some(&index) = indices.first() {
-                SendMessageW(
-                    self.controls.list,
-                    LVM_GETITEMRECT,
-                    index,
-                    &mut bounds as *mut _ as isize,
-                );
+            if let Some(bounds) = indices
+                .first()
+                .and_then(|&i| row_bounds(self.controls.list, i))
+            {
                 let mut anchor = POINT {
                     x: bounds.left,
                     y: bounds.bottom,
@@ -44,6 +44,7 @@ impl App {
                 x = anchor.x + scale(hwnd, 24);
                 y = anchor.y;
             } else {
+                let mut bounds = RECT::default();
                 GetWindowRect(self.controls.list, &mut bounds);
                 x = bounds.left + scale(hwnd, 24);
                 y = bounds.top + scale(hwnd, 32);
@@ -115,6 +116,7 @@ impl App {
             }
             add(REMOVE, "删除");
         } else {
+            add(CREATE_FOLDER, "新建文件夹");
             add(CREATE_FILE, "新建文件");
             add(UPLOAD, "上传文件");
         }

@@ -210,9 +210,11 @@ fn mutations_lock_ancestors_and_preserve_copied_content() -> Result<()> {
     let mut remote = Remote::connect(&profile, &path)?;
     let test_dir = format!("/mutation-{}", std::process::id());
     remote.sftp.mkdir(Path::new(&test_dir), 0o700).unwrap();
-    let created = remote
-        .mutate(&test_dir, Mutation::Create("新建.txt".into()))
-        .unwrap();
+    let create = |name: &str, kind| Mutation::Create {
+        name: name.into(),
+        kind,
+    };
+    let created = remote.mutate(&test_dir, create("新建.txt", NewEntry::File))?;
     assert_eq!(created.0, "新建.txt");
     let other = Remote::connect(&profile, &path).unwrap();
     let writing = other
@@ -233,15 +235,30 @@ fn mutations_lock_ancestors_and_preserve_copied_content() -> Result<()> {
         assert!(error.to_string().contains("其他窗口"));
     }
     drop(writing);
+    let parent = other.locks()?.tree(&test_dir).lock()?;
+    let error = remote
+        .mutate(&test_dir, create("旧目录", NewEntry::Folder))
+        .unwrap_err();
+    assert!(error.to_string().contains("其他窗口"));
+    drop(parent);
+    assert_eq!(
+        remote
+            .mutate(&test_dir, create("旧目录", NewEntry::Folder))?
+            .0,
+        "旧目录"
+    );
     assert!(
         remote
-            .mutate(&test_dir, Mutation::Create("新建.txt".into()))
-            .is_err()
+            .browse(&test_dir)?
+            .entries
+            .iter()
+            .any(|e| e.dir() && e.name == "旧目录")
     );
-    remote
-        .sftp
-        .mkdir(Path::new(&join(&test_dir, "旧目录")), 0o700)
-        .unwrap();
+    for name in ["新建.txt", "旧目录", "..", "a/b"] {
+        for kind in [NewEntry::File, NewEntry::Folder] {
+            assert!(remote.mutate(&test_dir, create(name, kind)).is_err());
+        }
+    }
     remote
         .mutate(
             &test_dir,

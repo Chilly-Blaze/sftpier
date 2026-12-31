@@ -3,7 +3,7 @@ use super::{App, ids::*};
 use crate::{
     config::Platform,
     dialog,
-    remote::{self, Mutation},
+    remote::{self, Mutation, NewEntry},
     terminal,
     win::*,
     worker::Request,
@@ -66,7 +66,7 @@ impl App {
             }
             BACK if self.can_leave() => self.leave_session(hwnd),
             COPY_ABSOLUTE | COPY_NAME => self.copy_paths(hwnd, id),
-            CREATE_FILE | RENAME | COPY | REMOVE => self.mutate(hwnd, id),
+            CREATE_FILE | CREATE_FOLDER | RENAME | COPY | REMOVE => self.mutate(hwnd, id),
             UPLOAD | DOWNLOAD | CANCEL_TRANSFER | FORCE_TRANSFER => self.transfer_command(hwnd, id),
             END_EDIT => self.end_edit(hwnd),
             UP => self.browse(remote::parent(&dir.path, dir.platform).to_owned()),
@@ -103,7 +103,14 @@ impl App {
             return;
         };
         let action = match id {
-            CREATE_FILE => dialog::name(hwnd, "新建文件", "").map(Mutation::Create),
+            CREATE_FILE | CREATE_FOLDER => {
+                let (title, kind) = if id == CREATE_FOLDER {
+                    ("新建文件夹", NewEntry::Folder)
+                } else {
+                    ("新建文件", NewEntry::File)
+                };
+                dialog::name(hwnd, title, "").map(|name| Mutation::Create { name, kind })
+            }
             RENAME => self.chosen().and_then(|entry| {
                 dialog::name(hwnd, "重命名", &entry.name).map(|to| Mutation::Rename {
                     from: entry.name.clone(),
@@ -141,6 +148,7 @@ impl App {
                 REMOVE => "正在删除远程项目…",
                 COPY => "正在复制远程项目…",
                 RENAME => "正在重命名…",
+                CREATE_FOLDER => "正在新建文件夹…",
                 _ => "正在新建文件…",
             };
             self.status(message, MUTED);

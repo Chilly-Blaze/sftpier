@@ -1,5 +1,6 @@
 //! A visible row always maps to the original model index. The same guard
 //! rebuilds both lists and restores redraw on every exit path.
+use super::Controls;
 use crate::win::{BLUSH, CANVAS, Icon, PANEL, animations, blend, invalidate, row, select};
 use std::time::Instant;
 use windows_sys::Win32::{
@@ -40,21 +41,22 @@ impl Rows {
         }
     }
 
-    pub(super) unsafe fn replace(&mut self, list: HWND) -> Update<'_> {
+    pub(super) unsafe fn replace<'a>(&'a mut self, controls: &'a Controls) -> Update<'a> {
+        let list = controls.list;
         self.visible.clear();
         self.pulse = None;
         self.hovered = None;
         SendMessageW(list, WM_SETREDRAW, 0, 0);
         SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
         Update {
-            list,
+            controls,
             visible: &mut self.visible,
         }
     }
 
     pub(super) unsafe fn highlight(&mut self, list: HWND, index: usize) {
         if let Some(row) = self.find(index) {
-            SendMessageW(list, LVM_ENSUREVISIBLE, row, 0);
+            select(list, row);
             self.pulse = animations().then(|| (row, Instant::now()));
             invalidate(list);
         }
@@ -111,13 +113,13 @@ impl Rows {
 }
 
 pub(super) struct Update<'a> {
-    list: HWND,
+    controls: &'a Controls,
     visible: &'a mut Vec<usize>,
 }
 
 impl Update<'_> {
     pub(super) unsafe fn push(&mut self, index: usize, icon: Icon, cells: &[&str]) {
-        row(self.list, self.visible.len(), icon, cells);
+        row(self.controls.list, self.visible.len(), icon, cells);
         self.visible.push(index);
     }
 }
@@ -125,10 +127,17 @@ impl Update<'_> {
 impl Drop for Update<'_> {
     fn drop(&mut self) {
         unsafe {
-            SendMessageW(self.list, WM_SETREDRAW, 1, 0);
-            invalidate(self.list);
+            SendMessageW(self.controls.list, WM_SETREDRAW, 1, 0);
+            self.controls.fit_rows();
+            invalidate(self.controls.list);
         }
     }
+}
+
+pub(super) unsafe fn row_bounds(list: HWND, row: usize) -> Option<RECT> {
+    let mut bounds = RECT::default();
+    (SendMessageW(list, LVM_GETITEMRECT, row, &mut bounds as *mut _ as isize) != 0)
+        .then_some(bounds)
 }
 
 pub(super) unsafe fn hit_row(list: HWND, point: POINT) -> Option<usize> {
@@ -137,6 +146,11 @@ pub(super) unsafe fn hit_row(list: HWND, point: POINT) -> Option<usize> {
         ..Default::default()
     };
     ScreenToClient(list, &mut hit.pt);
+    let mut client = RECT::default();
+    GetClientRect(list, &mut client);
+    if PtInRect(&client, hit.pt) == 0 {
+        return None;
+    }
     let index = SendMessageW(list, LVM_SUBITEMHITTEST, 0, &mut hit as *mut _ as isize);
     usize::try_from(index).ok()
 }

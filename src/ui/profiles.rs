@@ -33,7 +33,7 @@ impl App {
             Key::Text(field.to_lowercase())
         });
         {
-            let mut rows = self.rows.replace(self.controls.list);
+            let mut rows = self.rows.replace(&self.controls);
             for index in visible {
                 let profile = &profiles[index];
                 rows.push(

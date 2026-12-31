@@ -88,6 +88,11 @@ impl App {
                 false
             }
             _ if self.activity.busy() || self.drag.outgoing() || self.directory.is_none() => false,
+            Event::Over(point) | Event::Drop { point, .. }
+                if PtInRect(&self.controls.list_bounds(), point) == 0 =>
+            {
+                false
+            }
             Event::Over(point) => {
                 let target = self
                     .folder_at(point)

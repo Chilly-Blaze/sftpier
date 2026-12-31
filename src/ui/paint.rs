@@ -133,10 +133,10 @@ impl App {
             MUTED,
             DT_SINGLELINE | DT_VCENTER,
         );
+        let mut bounds = self.controls.list_bounds();
+        MapWindowPoints(null_mut(), hwnd, (&mut bounds as *mut RECT).cast(), 2);
+        fill(dc, &bounds, PANEL);
         if self.drag.target != Target::Outside {
-            let mut bounds = RECT::default();
-            GetWindowRect(self.controls.list, &mut bounds);
-            MapWindowPoints(null_mut(), hwnd, (&mut bounds as *mut RECT).cast(), 2);
             InflateRect(&mut bounds, 2, 2);
             let brush = CreateSolidBrush(ROSE);
             FrameRect(dc, &bounds, brush);

@@ -4,8 +4,13 @@ use crate::file_io;
 use crate::filename::{copy_name, require_leaf};
 use std::path::Path;
 
+pub enum NewEntry {
+    File,
+    Folder,
+}
+
 pub enum Mutation {
-    Create(String),
+    Create { name: String, kind: NewEntry },
     Rename { from: String, to: String },
     Copy(String),
     Delete(Vec<String>),
@@ -18,12 +23,24 @@ impl Remote {
         action: Mutation,
     ) -> Result<(String, &'static str)> {
         match action {
-            Mutation::Create(name) => {
+            Mutation::Create { name, kind } => {
                 require_leaf(&name)?;
                 let path = join(directory, &name);
                 let _lock = self.locks()?.tree(&path).lock()?;
-                self.exclusive(&path, 0o644)?.close()?;
-                Ok((name, "已新建文件"))
+                if self.exists(&path)? {
+                    return Err(failure("目标名称已存在。"));
+                }
+                let action = match kind {
+                    NewEntry::File => {
+                        self.exclusive(&path, 0o644)?.close()?;
+                        "已新建文件"
+                    }
+                    NewEntry::Folder => {
+                        self.sftp.mkdir(Path::new(&path), 0o755)?;
+                        "已新建文件夹"
+                    }
+                };
+                Ok((name, action))
             }
             Mutation::Rename { from, to } => {
                 require_leaf(&from)?;

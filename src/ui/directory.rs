@@ -51,6 +51,14 @@ impl App {
 
     pub(super) unsafe fn changed(&mut self, dir: Directory, name: &str, action: &str) {
         let highlight = dir.entries.iter().position(|entry| entry.name == name);
+        if highlight.is_some()
+            && self.filtering
+            && !name
+                .to_lowercase()
+                .contains(&text(self.controls.filter).trim().to_lowercase())
+        {
+            label(self.controls.filter, "");
+        }
         self.directory = Some(dir);
         self.render_directory();
         if let Some(index) = highlight {
@@ -90,7 +98,7 @@ impl App {
                 _ => entry.stat.mtime.into(),
             }
         });
-        let mut rows = self.rows.replace(self.controls.list);
+        let mut rows = self.rows.replace(&self.controls);
         for index in visible {
             let entry = &dir.entries[index];
             let icon = if entry.dir() {

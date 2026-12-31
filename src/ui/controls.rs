@@ -1,4 +1,5 @@
 //! Child-window ownership, view switching and DPI-aware layout.
+mod surface;
 use super::{App, ids::*};
 use crate::{drop_target, remote, terminal, win::*};
 use std::{cell::Cell, ptr::null_mut};
@@ -55,6 +56,7 @@ unsafe fn headings(list: HWND, remote: bool) {
 
 pub(super) struct Controls {
     pub list: HWND,
+    surface: Cell<RECT>,
     pub path: HWND,
     pub search: HWND,
     pub filter: HWND,
@@ -126,12 +128,14 @@ impl Controls {
         );
         let remote_buttons = toolbar(hwnd, &REMOTE_BUTTONS, false);
         let progress_bar = child(hwnd, "STATIC", "", SS_OWNERDRAW, 0, PROGRESS);
-        let registration = drop_target::Registration::register(list, hwnd, super::drag::on_event);
+        // The parent also owns the blank margins around the scrolling rows.
+        let registration = drop_target::Registration::register(hwnd, hwnd, super::drag::on_event);
         if let Err(e) = &registration {
             error(hwnd, &format!("无法注册文件拖放：{e}"));
         }
         Self {
             list,
+            surface: Cell::default(),
             status,
             search,
             filter,
@@ -287,8 +291,14 @@ impl App {
         placements.push((field, s(28), s(107), (right - s(28)).max(1), s(31)));
         let top = 151;
         let footer = if remote { 105 } else { 20 };
-        let list_height = (rect.bottom - s(top + footer) - dy).max(1);
-        placements.push((self.controls.list, s(28), s(top) + dy, w, list_height));
+        self.controls.surface.set(RECT {
+            left: s(28),
+            top: s(top) + dy,
+            right: rect.right - s(28),
+            bottom: rect.bottom - s(footer),
+        });
+        let list = self.controls.list_placement();
+        placements.push(list);
         placements.push((self.controls.progress_bar, s(28), s(95), w, s(4)));
         let status_left = if remote { s(206) } else { s(160) };
         placements.push((
@@ -316,6 +326,7 @@ impl App {
             ));
         }
         place_controls(&placements);
+        let w = list.3;
         let widths = if remote {
             let narrow = w < s(548);
             let time = s(if narrow { 155 } else { 176 });

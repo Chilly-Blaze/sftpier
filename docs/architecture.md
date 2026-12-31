@@ -107,11 +107,11 @@ flowchart LR
 
 ## 新功能如何落地
 
-### 增加“新建文件夹”
+### 扩展文件操作
 
-1. 在[命令编号](../src/ui/ids.rs)、[菜单](../src/ui/menu.rs)和 [actions](../src/ui/actions.rs) 加入口。复用名称表单和 `require_leaf`，让菜单和将来的键盘快捷键走同一条命令。
-2. 为 `remote::Mutation` 增加创建目录的分支。在变更层重新校验单个文件名、取得目标树锁、执行创建。成功返回名称和操作提示。
-3. 沿用 `Request::Mutate`、`Completion::Changed` 及刷新逻辑。用回环测试覆盖同名、非法名称、祖先锁冲突及创建成功后的选中行。界面变更补充截图场景。
+1. 在[命令编号](../src/ui/ids.rs)、[菜单](../src/ui/menu.rs)和 [actions](../src/ui/actions.rs) 加入口。菜单和快捷键走同一条命令。通过 [Rows](../src/ui/rows.rs) 将筛选、排序后的行号还原成模型索引。
+2. 文件和文件夹共用 `Mutation::Create`。名称表单负责输入，变更层用 `require_leaf` 校验单个文件名，在目标树锁内检查重名并执行独占创建。
+3. 沿用 `Request::Mutate`、`Completion::Changed` 及刷新逻辑。参考[回环测试](../src/remote/tests.rs)覆盖同名、非法名称和祖先锁冲突，用[长目录验收](../scripts/verify/folder.ps1)检查右键留白和新建后的选中行。
 
 ### 给目标机和跳板增加一个连接参数
 

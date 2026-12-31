@@ -13,8 +13,12 @@ if ($View -eq 'transfers') {
 } else {
     Start-Sleep -Milliseconds 780
 }
-if ($View -in 'remote','shared','remote-new','filter','sort','paths' -or $View.StartsWith('terminal-')) {
+if ($View -in 'remote','shared','remote-new','filter','sort','paths','folder' -or $View.StartsWith('terminal-')) {
     Wait-WindowText $main '已连接 ·'
+}
+if ($View -eq 'folder') {
+    & "$PSScriptRoot/folder.ps1" @PSBoundParameters
+    return
 }
 if ($View -eq 'paths') {
     $list = [Capture]::GetDlgItem($main, 100)

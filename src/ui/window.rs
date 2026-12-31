@@ -86,7 +86,18 @@ unsafe fn dispatch(
             let list = app.controls.list;
             app.rows.tick(list);
         }
-        WM_CONTEXTMENU if wp as HWND == app.controls.list => app.context_menu(hwnd, lp),
+        WM_CONTEXTMENU if wp as HWND == app.controls.list || wp as HWND == hwnd => {
+            let point = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            if wp as HWND == app.controls.list || PtInRect(&app.controls.list_bounds(), point) != 0
+            {
+                app.context_menu(hwnd, lp);
+            } else {
+                return None;
+            }
+        }
         WM_NOTIFY if lp != 0 => return app.notify(hwnd, lp),
         WM_SIZE | WM_DPICHANGED | WM_GETMINMAXINFO => app.resize(hwnd, msg, wp, lp),
         WM_TIMER if wp == TIMER => {
