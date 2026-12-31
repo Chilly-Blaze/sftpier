@@ -11,7 +11,8 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     UI::{
         Controls::{
-            DRAWITEMSTRUCT, EM_EMPTYUNDOBUFFER, EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL,
+            DRAWITEMSTRUCT, EM_EMPTYUNDOBUFFER, EM_GETPASSWORDCHAR, EM_SETCUEBANNER,
+            EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, EM_SETSEL,
         },
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
@@ -22,12 +23,15 @@ use zeroize::Zeroizing;
 mod jumps;
 
 #[derive(Clone, Copy)]
-enum Field {
+enum Field<'a> {
     Text,
-    Password { key: bool, saved: bool },
+    Password {
+        key: bool,
+        saved: Option<&'a Endpoint>,
+    },
     KeyFile,
 }
-type Input<'a> = (&'a str, String, Field);
+type Input<'a> = (&'a str, String, Field<'a>);
 
 const ACCEPT: usize = 1;
 const CANCEL: usize = 2;
@@ -41,6 +45,7 @@ const STATUS: i32 = 8;
 const DETAILS: usize = 9;
 const PASSWORD: usize = 17;
 const ADVANCED: usize = 18;
+const REVEAL: usize = 19;
 const ROW: i32 = 42;
 const CLASS: &str = "SftPier.Form";
 
@@ -56,12 +61,19 @@ struct Connection<'a> {
 
 type Validate<'a> = dyn Fn(HWND, &[HWND], Option<&Connection<'_>>) -> io::Result<()> + 'a;
 
+#[derive(Clone, Copy)]
+struct Conflict<'a> {
+    name: &'a str,
+    overwrite: bool,
+    upload: bool,
+}
+
 struct Form<'a> {
     fields: Vec<Input<'a>>,
     edits: Vec<HWND>,
     validate: &'a Validate<'a>,
     connection: Option<Connection<'a>>,
-    conflict: Option<(&'a str, bool)>,
+    conflict: Option<Conflict<'a>>,
     choice: usize,
     font: HFONT,
     brush: HBRUSH,
@@ -115,7 +127,7 @@ pub unsafe fn profile(owner: HWND, base: &Path, previous: Option<&Profile>) -> O
     result.into_inner()
 }
 
-fn endpoint_fields(previous: Option<&Endpoint>, user: &str) -> Vec<Input<'static>> {
+fn endpoint_fields<'a>(previous: Option<&'a Endpoint>, user: &str) -> Vec<Input<'a>> {
     let key = previous.and_then(|p| p.key_file.as_ref());
     vec![
         (
@@ -138,7 +150,7 @@ fn endpoint_fields(previous: Option<&Endpoint>, user: &str) -> Vec<Input<'static
             String::new(),
             Field::Password {
                 key: key.is_some(),
-                saved: previous.is_some() && key.is_none(),
+                saved: previous.filter(|p| p.key_file.is_none()),
             },
         ),
         (
@@ -165,7 +177,12 @@ unsafe fn read_port(edit: HWND) -> io::Result<u16> {
 
 unsafe fn read_login(hwnd: HWND) -> Login {
     if checked(hwnd, USE_KEY) {
-        Login::Key(text(GetDlgItem(hwnd, KEY_PATH)).trim().into())
+        Login::Key(
+            text(GetDlgItem(hwnd, KEY_PATH))
+                .trim()
+                .trim_matches('"')
+                .into(),
+        )
     } else {
         Login::Password(Zeroizing::new(text(GetDlgItem(hwnd, 105))))
     }
@@ -289,13 +306,45 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
 }
 
 pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> remote::Command {
+    use crate::transfer::CollisionChoice;
+    match collision(owner, name, overwrite, false, false) {
+        CollisionChoice::Rename(new_name) => remote::Command::ResolveEdit(Some(new_name)),
+        CollisionChoice::Overwrite => remote::Command::ResolveEdit(None),
+        CollisionChoice::Cancel => remote::Command::KeepEdit,
+    }
+}
+
+pub unsafe fn collision(
+    owner: HWND,
+    name: &str,
+    overwrite: bool,
+    upload: bool,
+    directory: bool,
+) -> crate::transfer::CollisionChoice {
+    use crate::transfer::CollisionChoice;
     let result = std::cell::RefCell::new(None);
     let choice = form(
         owner,
-        "远端文件已更改",
-        vec![("另存名称", remote::copy_name(name, false, 1), Field::Text)],
+        if upload {
+            "上传目标已存在"
+        } else {
+            "远端文件已更改"
+        },
+        vec![(
+            if upload {
+                "上传名称"
+            } else {
+                "另存名称"
+            },
+            remote::copy_name(name, directory, 1),
+            Field::Text,
+        )],
         None,
-        Some((name, overwrite)),
+        Some(Conflict {
+            name,
+            overwrite,
+            upload,
+        }),
         &|_, controls, _| {
             let new_name = text(controls[0]);
             remote::require_leaf(&new_name).map_err(io::Error::other)?;
@@ -307,9 +356,9 @@ pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> remote::Comm
         },
     );
     match choice {
-        ACCEPT => remote::Command::ResolveEdit(result.into_inner()),
-        OVERWRITE => remote::Command::ResolveEdit(None),
-        _ => remote::Command::KeepEdit,
+        ACCEPT => CollisionChoice::Rename(result.into_inner().unwrap()),
+        OVERWRITE => CollisionChoice::Overwrite,
+        _ => CollisionChoice::Cancel,
     }
 }
 
@@ -318,7 +367,7 @@ unsafe fn form(
     title: &str,
     fields: Vec<Input<'_>>,
     connection: Option<Connection<'_>>,
-    conflict: Option<(&str, bool)>,
+    conflict: Option<Conflict<'_>>,
     validate: &Validate<'_>,
 ) -> usize {
     let mut form = Form {
@@ -501,9 +550,30 @@ unsafe fn expand(hwnd: HWND, form: &mut Form<'_>) {
 
 unsafe fn update_login(hwnd: HWND) {
     let key = checked(hwnd, USE_KEY);
-    for (id, show) in [(105, !key), (KEY_PATH, key), (BROWSE_KEY as i32, key)] {
+    mask_password(hwnd, true);
+    for (id, show) in [
+        (105, !key),
+        (REVEAL as i32, !key),
+        (KEY_PATH, key),
+        (BROWSE_KEY as i32, key),
+    ] {
         ShowWindow(GetDlgItem(hwnd, id), if show { SW_SHOW } else { SW_HIDE });
     }
+}
+
+unsafe fn mask_password(hwnd: HWND, masked: bool) {
+    let edit = GetDlgItem(hwnd, 105);
+    SendMessageW(
+        edit,
+        EM_SETPASSWORDCHAR,
+        if masked { '●' as usize } else { 0 },
+        0,
+    );
+    invalidate(edit);
+    label(
+        GetDlgItem(hwnd, REVEAL as i32),
+        if masked { "显示" } else { "隐藏" },
+    );
 }
 
 unsafe fn auth_options(hwnd: HWND, font: HFONT, y: i32, key: bool) {
@@ -538,12 +608,21 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let s = |n| scale(hwnd, n);
                 let mut y = 18;
                 let margin = form.auth_margin();
-                if let Some((name, _)) = form.conflict {
+                if let Some(Conflict {
+                    name,
+                    upload,
+                    overwrite,
+                }) = form.conflict
+                {
                     let file = child(hwnd, "STATIC", name, WS_VISIBLE | 0x4080, 0, 0);
                     let hint = child(
                         hwnd,
                         "STATIC",
-                        "自动回传已暂停。另存为会在远端同一目录创建副本。",
+                        match (upload, overwrite) {
+                            (true, true) => "可修改上传名称以保留两个文件，或覆盖远端文件。",
+                            (true, false) => "已有同名项目，请修改上传名称以保留原项目。",
+                            _ => "自动回传已暂停。另存为会在远端同一目录创建副本。",
+                        },
                         WS_VISIBLE,
                         0,
                         0,
@@ -608,7 +687,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     );
                     SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
                     set_font(edit, form.font);
-                    let width = if matches!(field, Field::KeyFile) {
+                    let width = if matches!(field, Field::KeyFile | Field::Password { .. }) {
                         232
                     } else {
                         306
@@ -616,7 +695,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     MoveWindow(edit, s(164 + margin), s(y), s(width), s(30), 0);
                     form.edits.push(edit);
                     if let Field::Password { saved, .. } = field {
-                        if *saved {
+                        let reveal = child(hwnd, "BUTTON", "显示", WS_TABSTOP, 0, REVEAL as u16);
+                        set_font(reveal, form.font);
+                        MoveWindow(reveal, s(406 + margin), s(y), s(64), s(30), 0);
+                        if saved.is_some() {
                             SendMessageW(
                                 edit,
                                 EM_SETCUEBANNER,
@@ -643,11 +725,15 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         SelectObject(dc, old);
                         ReleaseDC(edit, dc);
                         let hint = if path.is_empty() || extent.cx > s(width - 8) {
-                            r"%USERPROFILE%\.ssh\id_rsa"
+                            let leaf = Path::new(&path)
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("id_rsa");
+                            format!(r"~\.ssh\{leaf}")
                         } else {
-                            &path
+                            path
                         };
-                        SendMessageW(edit, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
+                        SendMessageW(edit, EM_SETCUEBANNER, 1, wide(&hint).as_ptr() as isize);
                         let browse = child(
                             hwnd,
                             "BUTTON",
@@ -685,10 +771,23 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     y += 42;
                 }
                 let y = s(y + 6);
-                let mut buttons = if let Some((_, overwrite)) = form.conflict {
+                let mut buttons = if let Some(Conflict {
+                    overwrite, upload, ..
+                }) = form.conflict
+                {
                     let mut buttons = vec![
-                        (ACCEPT, 274, "另存为", BS_OWNERDRAW),
-                        (CANCEL, 378, "保留本地", BS_OWNERDRAW),
+                        (
+                            ACCEPT,
+                            274,
+                            if upload { "重命名" } else { "另存为" },
+                            BS_OWNERDRAW,
+                        ),
+                        (
+                            CANCEL,
+                            378,
+                            if upload { "取消" } else { "保留本地" },
+                            BS_OWNERDRAW,
+                        ),
                     ];
                     if overwrite {
                         buttons.push((OVERWRITE, 18, "覆盖远端", BS_OWNERDRAW));
@@ -723,7 +822,7 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 1;
             }
             WM_COMMAND
-                if wp & 0xffff == OVERWRITE && matches!((*data).conflict, Some((_, true))) =>
+                if wp & 0xffff == OVERWRITE && (*data).conflict.is_some_and(|c| c.overwrite) =>
             {
                 (*data).choice = OVERWRITE;
                 PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -767,6 +866,31 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if matches!(wp, USE_KEY | PASSWORD) {
                     update_login(hwnd);
                 }
+                return 0;
+            }
+            WM_COMMAND if wp == REVEAL && !checked(hwnd, USE_KEY) => {
+                let edit = GetDlgItem(hwnd, 105);
+                let reveal = SendMessageW(edit, EM_GETPASSWORDCHAR, 0, 0) != 0;
+                if reveal
+                    && GetWindowTextLengthW(edit) == 0
+                    && let Some(previous) = (*data).fields.iter().find_map(|(_, _, f)| match f {
+                        Field::Password { saved, .. } => *saved,
+                        _ => None,
+                    })
+                {
+                    match previous.password() {
+                        Ok(password) => {
+                            let value = Zeroizing::new(wide(&password));
+                            SetWindowTextW(edit, value.as_ptr());
+                            SendMessageW(edit, EM_EMPTYUNDOBUFFER, 0, 0);
+                        }
+                        Err(e) => {
+                            error(hwnd, &format!("无法读取保存的密码：{e}"));
+                            return 0;
+                        }
+                    }
+                }
+                mask_password(hwnd, !reveal);
                 return 0;
             }
             WM_COMMAND if wp == BROWSE_KEY => {

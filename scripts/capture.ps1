@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/release/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','new-key','advanced','probe-ok','probe-fail','probe-jump','jump-edit','remote','shared','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','new-key','password','advanced','probe-ok','probe-key','probe-fail','probe-jump','jump-edit','remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -85,7 +85,8 @@ public static class Capture {
 function Get-WindowHandle([uint32]$ProcessId,[string]$Class,[IntPtr]$Except = [IntPtr]::Zero) {
     for ($attempt=0; $attempt -lt 60; $attempt++) {
         $handle = [Capture]::Find($ProcessId, $Class)
-        if ($handle -ne [IntPtr]::Zero -and $handle -ne $Except) { return $handle }
+        if ($handle -ne [IntPtr]::Zero -and $handle -ne $Except -and
+            ($Class -eq 'SftPier.Main' -or [Capture]::IsWindowVisible($handle))) { return $handle }
         Start-Sleep -Milliseconds 100
     }
     throw "Window $Class did not appear"
@@ -119,7 +120,7 @@ function Save-WindowImage([IntPtr]$handle, [string]$FileName) {
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @('--verify-ui')
-if ($View -in 'remote','shared','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
+if ($View -in 'remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
     $appArguments = @('--verify-server', $FixturePort, $View)
     if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
@@ -151,7 +152,7 @@ try {
             Start-Sleep -Milliseconds 20
         }
     }
-    if ($View -in 'new','new-windows','new-key','advanced','probe-ok','probe-fail','probe-jump','jump-edit') {
+    if ($View -in 'new','new-windows','new-key','password','advanced','probe-ok','probe-key','probe-fail','probe-jump','jump-edit') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]103, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
         $advanced = [Capture]::GetDlgItem($handle, 18)
@@ -208,6 +209,11 @@ try {
             for ($i=0; $i -lt $values.Count; $i++) {
                 [void][Capture]::SetText([Capture]::GetDlgItem($handle, (100+$i)), 12, [UIntPtr]::Zero, $values[$i])
             }
+            if ($View -eq 'probe-key') {
+                if (!$env:SFTPIER_FIXTURE_KEY) { throw 'Missing fixture key' }
+                [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 5), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+                [void][Capture]::SetText([Capture]::GetDlgItem($handle, 106), 12, [UIntPtr]::Zero, $env:SFTPIER_FIXTURE_KEY)
+            }
             [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 7), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
             $expected = if ($View -ne 'probe-fail') { '测试成功' } else { '测试失败' }
             for ($i=0; $i -lt 150 -and ![Capture]::Tree($handle).Contains($expected); $i++) {
@@ -218,9 +224,21 @@ try {
         if ($View -eq 'new-key') {
             [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 5), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
         }
-        $keyMode = $View -in 'new-key','jump-edit'
-        if ([Capture]::IsWindowVisible([Capture]::GetDlgItem($handle,105)) -eq $keyMode -or
-            [Capture]::IsWindowVisible([Capture]::GetDlgItem($handle,106)) -ne $keyMode) { throw 'Expected only one login field' }
+        if ($View -eq 'password') {
+            $edit = [Capture]::GetDlgItem($handle,105)
+            $reveal = [Capture]::GetDlgItem($handle,19)
+            [void][Capture]::SetText($edit,12,[UIntPtr]::Zero,'test-1234')
+            foreach ($masked in $false,$true,$false) {
+                [void][Capture]::SendMessage($reveal,0xf5,[UIntPtr]::Zero,[IntPtr]::Zero)
+                if (([Capture]::SendMessage($edit,0xd2,[UIntPtr]::Zero,[IntPtr]::Zero).ToInt32() -ne 0) -ne $masked) {
+                    throw 'Password visibility did not toggle'
+                }
+            }
+        }
+        $keyMode = $View -in 'new-key','jump-edit','probe-key'
+        if ([Capture]::IsWindowVisible([Capture]::GetDlgItem($handle,19)) -eq $keyMode -or
+            [Capture]::IsWindowVisible([Capture]::GetDlgItem($handle,105)) -eq $keyMode -or
+            [Capture]::IsWindowVisible([Capture]::GetDlgItem($handle,106)) -ne $keyMode) { throw ('Expected only one login field ' + [Capture]::Tree($handle)) }
         if ($View -eq 'new-windows') {
             $system = [Capture]::GetDlgItem($handle, 3)
             [void][Capture]::SendMessage($system, 0x14e, [UIntPtr]1, [IntPtr]::Zero)
@@ -305,6 +323,17 @@ try {
         Start-Sleep -Milliseconds 650
         if (![Capture]::Tree($handle).Contains('覆盖远端')) { throw 'Missing conflict prompt' }
     }
+    if ($View -eq 'upload') {
+        $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+        $tree = [Capture]::Tree($handle)
+        foreach ($expected in '重命名','覆盖远端','取消','README.txt') {
+            if (!$tree.Contains($expected)) { throw $tree }
+        }
+    }
+    if ($View -eq 'unknown') {
+        $handle = Get-WindowHandle $process.Id '#32770'
+        if (![Capture]::Tree($handle).Contains('打开方式')) { throw [Capture]::Tree($handle) }
+    }
     if ($View -eq 'remote-new') {
         [void][Capture]::PostMessage($main, 0x111, [UIntPtr]115, [IntPtr]::Zero)
         $handle = Get-WindowHandle $process.Id 'SftPier.Form'
@@ -317,6 +346,15 @@ try {
         Start-Sleep -Milliseconds 350
     }
     Save-WindowImage $handle "$Stage-$View"
+    if ($View -in 'upload','unknown') {
+        $cancel = if ($View -eq 'unknown') { 7 } else { 2 }
+        [void][Capture]::PostMessage($handle, 0x111, [UIntPtr]$cancel, [IntPtr]::Zero)
+        $handle = $main
+        Start-Sleep -Milliseconds 450
+        if ($View -eq 'upload' -and ![Capture]::Tree($main).Contains('已取消')) {
+            throw [Capture]::Tree($main)
+        }
+    }
     if ($View -eq 'shared') {
         Save-WindowImage $other "$Stage-$View-2"
     }
@@ -329,6 +367,24 @@ try {
         }
         $saved = Get-Content "$base/connections.json" -Raw | ConvertFrom-Json
         if ($saved.profiles[0].name -ne '本地测试') { throw 'Save after test failed' }
+        if ($View -eq 'probe-key' -and ($saved.profiles[0].key_file -ne $env:SFTPIER_FIXTURE_KEY -or
+            $saved.profiles[0].secret.Count -ne 0)) { throw 'Key profile saved incorrectly' }
+        if ($View -eq 'probe-ok') {
+            $list = [Capture]::GetDlgItem($main, 100)
+            [void][Capture]::PostMessage($list, 0x100, [UIntPtr]36, [IntPtr]::Zero)
+            Start-Sleep -Milliseconds 200
+            [void][Capture]::PostMessage($main, 0x111, [UIntPtr]104, [IntPtr]::Zero)
+            $handle = Get-WindowHandle $process.Id 'SftPier.Form'
+            [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 19), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
+            $edit = [Capture]::GetDlgItem($handle,105)
+            $value = [Text.StringBuilder]::new(64)
+            [void][Capture]::ReadText($edit, 13, [UIntPtr]64, $value)
+            if ($value.ToString() -ne 'loopback-fixture') { throw 'Saved fixture password was not displayed' }
+            foreach ($id in 5,17) {
+                [void][Capture]::SendMessage([Capture]::GetDlgItem($handle,$id),0xf5,[UIntPtr]::Zero,[IntPtr]::Zero)
+            }
+            if (![Capture]::SendMessage($edit,0xd2,[UIntPtr]::Zero,[IntPtr]::Zero).ToInt32()) { throw 'Password left unmasked' }
+        }
         if ($View -eq 'probe-jump') {
             $route = $saved.profiles[0].jumps
             if ($route.Count -ne 2 -or $route[0].host -ne '127.0.0.1' -or $route[1].host -ne 'jump.internal') {

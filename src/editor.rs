@@ -62,7 +62,7 @@ enum Version {
     Other,
 }
 
-fn inspect(remote: &Remote, path: &str) -> Result<Option<ssh2::FileStat>> {
+pub(crate) fn inspect(remote: &Remote, path: &str) -> Result<Option<ssh2::FileStat>> {
     match remote.sftp.lstat(Path::new(path)) {
         Ok(stat) => Ok(Some(stat)),
         Err(e) if matches!(e.code(), ssh2::ErrorCode::SFTP(2 | 10)) => Ok(None),
@@ -123,7 +123,12 @@ pub enum Update {
 
 impl Editing {
     pub fn start(remote: &Remote, base: &Path, path: String, name: String) -> Result<Self> {
-        Self::open_with(remote, base, path, name, open_default)
+        let opener = if supported(&name) {
+            open_default
+        } else {
+            choose_application
+        };
+        Self::open_with(remote, base, path, name, opener)
     }
 
     fn open_with(
@@ -133,11 +138,6 @@ impl Editing {
         name: String,
         opener: impl FnOnce(&Path) -> Result<EditorProcess>,
     ) -> Result<Self> {
-        if !supported(&name) {
-            return Err(failure(
-                "请使用“下载所选”打开此类型。直接打开支持常见文档、文本和图像。",
-            ));
-        }
         let snapshot = remote.locks()?.read_file(&path).lock()?;
         let original_stat = remote.sftp.lstat(Path::new(&path))?;
         if !original_stat.is_file() {
@@ -158,11 +158,12 @@ impl Editing {
                 .and_then(|part| part.to_str())
                 .unwrap_or("document");
             let stem: String = stem.chars().take(60).collect();
-            let ext = original
-                .extension()
-                .and_then(|part| part.to_str())
-                .unwrap_or("txt");
-            let file = local_child(&contents, &format!("{stem} [{window_marker}].{ext}"))?;
+            // Preserve both unknown suffixes and extensionless names for Open With.
+            let local_name = match original.extension().and_then(|part| part.to_str()) {
+                Some(ext) => format!("{stem} [{window_marker}].{ext}"),
+                None => format!("[{window_marker}] {name}"),
+            };
+            let file = local_child(&contents, &local_name)?;
             let mut input = remote.sftp.open(Path::new(&path))?;
             let mut output = OpenOptions::new()
                 .write(true)
@@ -435,7 +436,7 @@ fn publish_new(remote: &Remote, temp: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
-fn supported(name: &str) -> bool {
+pub(crate) fn supported(name: &str) -> bool {
     Path::new(name)
         .extension()
         .and_then(|ext| ext.to_str())
@@ -481,9 +482,23 @@ pub(crate) fn unique_id() -> String {
     )
 }
 
-fn digest(mut input: impl Read) -> io::Result<Hash> {
+fn digest(input: impl Read) -> io::Result<Hash> {
+    digest_with_stop(input, None)
+}
+
+pub(crate) fn digest_with_stop(mut input: impl Read, stop: Option<&Stop>) -> io::Result<Hash> {
     let mut hash = Sha256::new();
-    io::copy(&mut input, &mut hash)?;
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        if stop.is_some_and(Stop::cancelled) {
+            return Err(io::Error::other("传输已取消。"));
+        }
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
     Ok(hash.finalize().into())
 }
 
@@ -520,6 +535,24 @@ impl Drop for EditorProcess {
                 CloseHandle(self.0 as HANDLE);
             }
         }
+    }
+}
+
+fn choose_application(path: &Path) -> Result<EditorProcess> {
+    let file: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let info = OPENASINFO {
+        pcszFile: file.as_ptr(),
+        oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+        ..Default::default()
+    };
+    let _ole = unsafe { crate::drop_target::Ole::init()? };
+    let hr = unsafe { SHOpenWithDialog(std::ptr::null_mut(), &info) };
+    match hr {
+        S_OK => Ok(EditorProcess(0)),
+        code if code == S_FALSE || code == 0x800704C7_u32 as i32 => {
+            Err(io::Error::from(io::ErrorKind::Interrupted).into())
+        }
+        _ => Err(failure(format!("Windows 打开方式失败（0x{hr:08X}）。"))),
     }
 }
 
@@ -584,7 +617,7 @@ fn editor_window(name: &str) -> bool {
 
 // Libssh2's Rust wrapper lacks the OpenSSH atomic rename API. Use a separate SFTP
 // subsystem channel so the ordinary SFTP handle never sees these packets.
-fn atomic_replace(session: &Session, from: &str, to: &str) -> Result<()> {
+pub(crate) fn atomic_replace(session: &Session, from: &str, to: &str) -> Result<()> {
     let mut channel = session.channel_session()?;
     channel.subsystem("sftp")?;
     packet(&mut channel, &[1, 0, 0, 0, 3])?;
@@ -632,6 +665,60 @@ mod tests {
     use super::*;
     use crate::config::Profile;
     use zeroize::Zeroizing;
+
+    #[test]
+    #[ignore = "requires project-local loopback SFTP fixture"]
+    fn unknown_files_keep_their_suffix_and_upload_changes() -> Result<()> {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(unique_id());
+        fs::create_dir(&base)?;
+        let profile = Profile::new(
+            "shared".into(),
+            "127.0.0.1".into(),
+            std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
+            "fixture".into(),
+            "/".into(),
+            Zeroizing::new("loopback-fixture".into()),
+            None,
+        )?;
+        let mut a = Remote::connect(&profile, &base)?;
+        let b = Remote::connect(&profile, &base)?;
+        let dir = join("/", &unique_id());
+        a.sftp.mkdir(Path::new(&dir), 0o700)?;
+        for name in ["Dockerfile", "settings.unknown", ".env"] {
+            assert!(!supported(name));
+            let path = join(&dir, name);
+            a.exclusive(&path, 0o600)?.close()?;
+            let mut edit = Editing::open_with(&a, &base, path.clone(), name.into(), |file| {
+                assert!(
+                    file.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .ends_with(name.split('.').next_back().unwrap())
+                );
+                Ok(EditorProcess(0))
+            })?;
+            fs::write(&edit.file, b"edited")?;
+            assert!(matches!(edit.poll(&mut a), Update::Waiting));
+            edit.candidate.as_mut().unwrap().1 -= SETTLE;
+            assert!(matches!(edit.poll(&mut a), Update::Saved(_)));
+            assert_eq!(
+                digest(b.sftp.open(Path::new(&path))?)?,
+                Hash::from(Sha256::digest(b"edited"))
+            );
+            edit.clean()?;
+            let cancelled = Editing::open_with(&a, &base, path.clone(), name.into(), |_| {
+                Err(io::Error::from(io::ErrorKind::Interrupted).into())
+            });
+            assert!(cancelled.is_err());
+            assert!(fs::read_dir(base.join("edits"))?.next().is_none());
+            a.sftp.unlink(Path::new(&path))?;
+        }
+        a.delete_tree(&dir, 0)?;
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires project-local loopback SFTP fixture"]

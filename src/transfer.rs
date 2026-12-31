@@ -16,6 +16,7 @@ use std::{
 mod archive;
 mod exec;
 pub mod peer;
+mod upload;
 
 pub(crate) use exec::try_remove_directory;
 
@@ -68,6 +69,12 @@ impl Drop for Unbind<'_> {
     fn drop(&mut self) {
         self.0.unbind();
     }
+}
+
+pub enum CollisionChoice {
+    Overwrite,
+    Rename(String),
+    Cancel,
 }
 
 pub enum Transfer {
@@ -196,6 +203,7 @@ fn run_bound(
     let mut plan = Vec::new();
     let mut ends = Vec::new();
     let _lock;
+    let mut replacements = upload::Replacements::default();
     match transfer {
         Transfer::Send {
             pipe,
@@ -210,6 +218,7 @@ fn run_bound(
         Transfer::Upload { paths, target } => {
             let mut locks = remote.locks()?;
             let mut roots = Vec::new();
+            let mut names = std::collections::BTreeSet::new();
             for local in paths {
                 check_stop(stop)?;
                 let leaf = local
@@ -217,8 +226,13 @@ fn run_bound(
                     .and_then(|s| s.to_str())
                     .filter(|s| valid_leaf(s))
                     .ok_or_else(|| failure(format!("无法上传此名称：{}", local.display())))?;
-                let dest = join(&target, leaf);
+                let (dest, replacement) =
+                    upload::destination(remote, &target, leaf, &local, &mut names, stop)?;
                 locks.local_tree(&local)?.tree(&dest);
+                if let Some(pending) = replacement {
+                    locks.tree(&pending.target);
+                    replacements.insert(dest.clone(), pending);
+                }
                 roots.push((local, dest));
             }
             _lock = locks.lock()?;
@@ -344,7 +358,12 @@ fn run_bound(
                                 size: None,
                                 uid: None,
                                 gid: None,
-                                perm: Some(mode(meta)),
+                                perm: Some(
+                                    replacements
+                                        .get(path)
+                                        .and_then(|p| p.before.mode)
+                                        .unwrap_or_else(|| mode(meta)),
+                                ),
                                 atime: timestamp(meta.accessed()),
                                 mtime: timestamp(meta.modified()),
                             },
@@ -355,6 +374,7 @@ fn run_bound(
             }
         }
         check_stop(stop)?;
+        upload::publish(remote, &replacements, stop, &mut created)?;
         Ok(plan.len())
     })();
     if let Err(error) = result {

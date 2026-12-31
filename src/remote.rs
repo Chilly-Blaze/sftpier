@@ -16,6 +16,7 @@ use std::{
 };
 
 mod jump;
+mod key;
 mod locks;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -255,6 +256,36 @@ impl Remote {
             Ok(_) => Ok(true),
             Err(e) if is_missing(&e) => Ok(false),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn upload_conflict(
+        &self,
+        name: &str,
+        overwrite: bool,
+        directory: bool,
+        stop: &Stop,
+    ) -> Result<transfer::CollisionChoice> {
+        let events = self
+            .events
+            .as_ref()
+            .ok_or_else(|| failure(format!("目标已存在：{name}")))?;
+        let (reply, answer) = mpsc::channel();
+        events
+            .send(Event::UploadConflict {
+                name: name.into(),
+                overwrite,
+                directory,
+                reply,
+            })
+            .map_err(|_| failure("传输已取消。"))?;
+        loop {
+            transfer::check_stop(stop)?;
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(choice) => return Ok(choice),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failure("传输已取消。")),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 
@@ -621,30 +652,33 @@ fn login(
 }
 
 pub(crate) fn default_key() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| home.join(".ssh").join("id_rsa"))
+    let folder = std::env::home_dir()?.join(".ssh");
+    Some(
+        ["id_rsa", "id_ed25519", "id_ecdsa"]
+            .into_iter()
+            .map(|name| folder.join(name))
+            .find(|key| key.is_file())
+            .unwrap_or_else(|| folder.join("id_rsa")),
+    )
 }
 
 fn authenticate_key(session: &Session, user: &str, key: &Path) -> Result<()> {
     if !key.as_os_str().is_empty() {
+        let expanded;
+        let key = if let Ok(relative) = key.strip_prefix("~")
+            && let Some(home) = std::env::home_dir()
+        {
+            expanded = home.join(relative);
+            &expanded
+        } else {
+            key
+        };
         if !key.is_file() {
             return Err(failure(format!("找不到 SSH 私钥文件：{}", key.display())));
         }
-        return session
-            .userauth_pubkey_file(user, None, key, None)
-            .map_err(|e| {
-                failure(format!(
-                    "SSH 私钥认证失败，请检查 RSA PEM 文件或使用 SSH 代理。{e}"
-                ))
-            });
+        return key::file(session, user, key);
     }
-    if let Ok(mut agent) = session.agent()
-        && agent.connect().is_ok()
-        && agent.list_identities().is_ok()
-        && let Ok(keys) = agent.identities()
-        && keys
-            .iter()
-            .any(|identity| agent.userauth(user, identity).is_ok())
-    {
+    if key::agent(session, user, None) {
         return Ok(());
     }
     if let Some(key) = default_key()
@@ -653,7 +687,7 @@ fn authenticate_key(session: &Session, user: &str, key: &Path) -> Result<()> {
         return authenticate_key(session, user, &key);
     }
     Err(failure(
-        "SSH 密钥认证失败。请将密钥加载到 SSH 代理，或选择 RSA PEM 私钥文件。",
+        "SSH 密钥认证失败。请将密钥加载到 SSH 代理，或选择 OpenSSH 或 RSA PEM 私钥文件。",
     ))
 }
 
@@ -786,6 +820,13 @@ pub enum Event {
     },
     Progress(Progress),
     Deleting(String),
+    UploadConflict {
+        name: String,
+        overwrite: bool,
+        directory: bool,
+        reply: Sender<transfer::CollisionChoice>,
+    },
+    OpenCancelled,
     EditOpened(String),
     EditSaved(String),
     EditFinished(String),
@@ -902,6 +943,13 @@ impl Worker {
                             Ok(edit) => {
                                 editing = Some(edit);
                                 Event::EditOpened(name)
+                            }
+                            Err(e)
+                                if e.downcast_ref::<io::Error>().is_some_and(|err| {
+                                    err.kind() == io::ErrorKind::Interrupted
+                                }) =>
+                            {
+                                Event::OpenCancelled
                             }
                             Err(e) => Event::Failed(format!("打开失败：{e}")),
                         }
@@ -1108,8 +1156,126 @@ mod tests {
         remote.interrupt();
         remote.ensure_connected()?;
         assert_eq!(remote.browse("/")?.path, "/");
+        let fixture = PathBuf::from(std::env::var("SFTPIER_FIXTURE_KEY")?);
+        for name in [
+            "pkcs8.pem",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_ecdsa384",
+            "id_ecdsa521",
+        ] {
+            let path = base.join(format!("测试 密钥 {name}"));
+            std::fs::copy(fixture.with_file_name(name), &path)?;
+            profile.target.key_file = Some(path);
+            probe(&profile, &base).map_err(|e| failure(format!("{name}: {e}")))?;
+        }
         profile.target.key_file = Some(base.join("missing.pem"));
         assert!(Remote::connect(&profile, &base).is_err());
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires project-local loopback SFTP fixture"]
+    fn upload_collision_cancel_rename_overwrite_and_stale_approval() -> Result<()> {
+        use std::io::{Read, Write};
+        use transfer::CollisionChoice::*;
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".work")
+            .join(crate::editor::unique_id());
+        fs::create_dir(&base)?;
+        let profile = Profile::new(
+            "test".into(),
+            "127.0.0.1".into(),
+            std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
+            "fixture".into(),
+            "/".into(),
+            Zeroizing::new("loopback-fixture".into()),
+            None,
+        )?;
+        let mut remote = Remote::connect(&profile, &base)?;
+        let other = Remote::connect(&profile, &base)?;
+        let target = join("/", &crate::editor::unique_id());
+        let local = base.join("file");
+        fs::write(&local, b"new")?;
+        other.sftp.mkdir(Path::new(&target), 0o700)?;
+        let original = join(&target, "file");
+        let set = |bytes: &[u8]| -> Result<()> {
+            let mut file = other.sftp.create(Path::new(&original))?;
+            file.write_all(bytes)?;
+            file.close()?;
+            Ok(())
+        };
+        let read = |name| -> Result<Vec<u8>> {
+            let mut data = Vec::new();
+            other
+                .sftp
+                .open(Path::new(&join(&target, name)))?
+                .read_to_end(&mut data)?;
+            Ok(data)
+        };
+        set(b"old")?;
+        let (tx, rx) = mpsc::channel();
+        remote.events = Some(tx);
+        let mut upload = |choice, concurrent: bool, cancel: bool| -> Result<usize> {
+            let op = Transfer::Upload {
+                paths: vec![local.clone()],
+                target: target.clone(),
+            };
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let stop = Stop::default();
+                    transfer::run(&mut remote, op, &stop, |p| {
+                        if cancel && p.count > 0 {
+                            stop.cancel();
+                        }
+                    })
+                });
+                let Event::UploadConflict {
+                    name,
+                    overwrite,
+                    reply,
+                    ..
+                } = rx.recv_timeout(Duration::from_secs(4))?
+                else {
+                    panic!("no prompt")
+                };
+                assert_eq!(name, "file");
+                assert!(overwrite);
+                if concurrent {
+                    set(b"ext")?;
+                }
+                reply.send(choice).unwrap();
+                worker.join().unwrap()
+            })
+        };
+        assert!(
+            upload(Cancel, false, false)
+                .unwrap_err()
+                .to_string()
+                .contains("取消")
+        );
+        assert_eq!(upload(Rename("copy".into()), false, false)?, 1);
+        assert_eq!(read("file")?, b"old");
+        assert_eq!(read("copy")?, b"new");
+        assert!(
+            upload(Overwrite, true, false)
+                .unwrap_err()
+                .to_string()
+                .contains("已变化")
+        );
+        assert!(
+            upload(Overwrite, false, true)
+                .unwrap_err()
+                .to_string()
+                .contains("取消")
+        );
+        assert_eq!(read("file")?, b"ext");
+        assert_eq!(upload(Overwrite, false, false)?, 1);
+        assert_eq!(read("file")?, b"new");
+        assert_eq!(other.entries(&target)?.0.len(), 2);
+        other.delete_tree(&target, 0)?;
         fs::remove_dir_all(base)?;
         Ok(())
     }

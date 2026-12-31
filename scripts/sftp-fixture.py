@@ -13,6 +13,8 @@ import threading
 import time
 
 import paramiko
+from cryptography.hazmat.primitives import serialization as keys
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 
 class Login(paramiko.ServerInterface):
@@ -178,7 +180,7 @@ class Login(paramiko.ServerInterface):
 
     def check_auth_publickey(self, username, key):
         return (paramiko.AUTH_SUCCESSFUL
-                if username == "fixture" and key == self.options.client_key
+                if username == "fixture" and key in self.options.client_keys
                 else paramiko.AUTH_FAILED)
 
     def check_auth_password(self, username, password):
@@ -341,8 +343,21 @@ def main():
     (root / "settings.json").write_text('{"test": true}\n', encoding="utf-8")
     (root / "report.csv").write_text("item,amount\nOne,1\n", encoding="utf-8")
     (root / "archive.bin").write_bytes(bytes(range(256)) * 64)
-    options.client_key = paramiko.RSAKey.generate(2048)
-    options.client_key.write_private_key_file(str(options.base / "fixture.pem"))
+    rsa = paramiko.RSAKey.generate(2048)
+    rsa.write_private_key_file(str(options.base / "fixture.pem"))
+    (options.base / "pkcs8.pem").write_bytes(rsa.key.private_bytes(
+        keys.Encoding.PEM, keys.PrivateFormat.PKCS8, keys.NoEncryption()))
+    options.client_keys = []
+    for name, key in [
+        ("rsa", rsa.key),
+        ("ed25519", ed25519.Ed25519PrivateKey.generate()),
+        ("ecdsa", ec.generate_private_key(ec.SECP256R1())),
+        ("ecdsa384", ec.generate_private_key(ec.SECP384R1())),
+        ("ecdsa521", ec.generate_private_key(ec.SECP521R1())),
+    ]:
+        path = options.base / ("id_" + name)
+        path.write_bytes(key.private_bytes(keys.Encoding.PEM, keys.PrivateFormat.OpenSSH, keys.NoEncryption()))
+        options.client_keys.append(paramiko.PKey.from_path(path))
     key = paramiko.RSAKey.generate(2048)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

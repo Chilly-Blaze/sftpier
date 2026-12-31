@@ -647,6 +647,18 @@ impl App {
                 self.directory_status();
                 return;
             }
+            Event::UploadConflict {
+                name,
+                overwrite,
+                directory,
+                reply,
+            } => {
+                if !self.stop.as_ref().is_some_and(Stop::cancelled) {
+                    let choice = dialog::collision(hwnd, name, *overwrite, true, *directory);
+                    let _ = reply.send(choice);
+                }
+                return;
+            }
             Event::EditConflict(name, overwrite) => {
                 let choice = dialog::conflict(hwnd, name, *overwrite);
                 let _ = worker.commands.send(choice);
@@ -709,8 +721,26 @@ impl App {
                 self.render_metrics(None);
                 self.switch(hwnd, true);
                 self.render_directory();
+                if verify_port().is_some() {
+                    match std::env::args().nth(3).as_deref() {
+                        Some("unknown") => self.open_file(hwnd, "archive.bin"),
+                        Some("upload") => {
+                            let file = self.profiles.base.join("README.txt");
+                            if std::fs::write(&file, b"upload test").is_ok() {
+                                self.launch_transfer(
+                                    hwnd,
+                                    Transfer::Upload {
+                                        paths: vec![file],
+                                        target: "/".into(),
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if self.fixture_edit {
-                    self.open_file("SftPier-verify-edit.txt");
+                    self.open_file(hwnd, "SftPier-verify-edit.txt");
                 }
                 if self.fixture_transfer
                     && let Some(entry) = self
@@ -793,6 +823,10 @@ impl App {
                     );
                 }
             }
+            Event::OpenCancelled => {
+                self.selection_changed();
+                self.directory_status();
+            }
             Event::EditOpened(name) => {
                 self.editing = true;
                 self.edit_failed = false;
@@ -804,6 +838,7 @@ impl App {
             Event::Connection(_)
             | Event::Deleting(_)
             | Event::Progress(_)
+            | Event::UploadConflict { .. }
             | Event::EditConflict(..)
             | Event::EditSaved(_)
             | Event::EditFinished(_)
@@ -1065,13 +1100,27 @@ impl App {
         }
     }
 
-    unsafe fn open_file(&mut self, name: &str) {
+    unsafe fn open_file(&mut self, hwnd: HWND, name: &str) {
         if self.busy || self.editing {
             return;
         }
         let (Some(worker), Some(dir)) = (&self.session, &self.directory) else {
             return;
         };
+        if !crate::editor::supported(name) {
+            let question = format!(
+                "轻栈不支持直接打开“{name}”。\n\n是否通过 Windows「打开方式」选择应用进行编辑？保存后会自动回传。请仅打开可信文件。"
+            );
+            if MessageBoxW(
+                hwnd,
+                wide(&question).as_ptr(),
+                wide("选择打开方式").as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) != IDYES
+            {
+                return;
+            }
+        }
         if worker
             .commands
             .send(Command::Open {
@@ -1372,7 +1421,7 @@ impl App {
                 END_EDIT => self.end_edit(hwnd),
                 OPEN => {
                     if let Some(entry) = self.chosen().filter(|e| e.file()) {
-                        self.open_file(&entry.name.clone());
+                        self.open_file(hwnd, &entry.name.clone());
                     }
                 }
                 UP => self.browse(remote::parent(&dir.path, dir.platform).to_owned()),
@@ -1393,7 +1442,7 @@ impl App {
                         if entry.dir() {
                             self.browse(remote::join(&dir.path, &entry.name));
                         } else if entry.file() {
-                            self.open_file(&entry.name.clone());
+                            self.open_file(hwnd, &entry.name.clone());
                         }
                     }
                 }
