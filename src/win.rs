@@ -1,5 +1,12 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod graphics;
+mod list;
+mod theme;
+pub(crate) use graphics::{buffered, fill, font, measure, paint_text, rounded};
+pub(crate) use list::{column, list, row, select, selected};
+pub(crate) use theme::*;
+
 pub(crate) mod memory;
 mod shell;
 pub(crate) use shell::{Ole, choose_file, select_folder};
@@ -11,29 +18,6 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
 };
-
-pub const CANVAS: u32 = rgb(0xff, 0xf9, 0xfa);
-pub const PANEL: u32 = rgb(0xff, 0xff, 0xff);
-pub const BORDER: u32 = rgb(0xf3, 0xd9, 0xe0);
-pub const ROSE: u32 = rgb(0xd9, 0x6b, 0x8b);
-pub const BLUSH: u32 = rgb(0xfc, 0xe8, 0xee);
-pub const INK: u32 = rgb(0x2d, 0x22, 0x26);
-pub const MUTED: u32 = rgb(0x7a, 0x66, 0x6d);
-pub const STATUS_TEXT_SUCCESS: u32 = rgb(0x27, 0x74, 0x59);
-pub const FAILURE: u32 = rgb(0xa7, 0x34, 0x48);
-
-pub const fn rgb(r: u32, g: u32, b: u32) -> u32 {
-    r | (g << 8) | (b << 16)
-}
-
-pub fn blend(from: u32, to: u32, amount: f32) -> u32 {
-    let channel = |shift: u32| {
-        let a = ((from >> shift) & 255) as f32;
-        let b = ((to >> shift) & 255) as f32;
-        ((a + (b - a) * amount).round() as u32) << shift
-    };
-    channel(0) | channel(8) | channel(16)
-}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -116,100 +100,6 @@ pub unsafe fn scale(hwnd: HWND, px: i32) -> i32 {
     (px * dpi + 48) / 96
 }
 
-pub unsafe fn font(hwnd: HWND, size: i32, weight: i32) -> HFONT {
-    CreateFontW(
-        -scale(hwnd, size),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        DEFAULT_PITCH as u32,
-        wide("Segoe UI").as_ptr(),
-    )
-}
-
-pub unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
-    let brush = CreateSolidBrush(color);
-    FillRect(dc, rect, brush);
-    DeleteObject(brush);
-}
-
-pub unsafe fn paint_text(
-    dc: HDC,
-    rect: &mut RECT,
-    text: &str,
-    font: HFONT,
-    color: u32,
-    format: u32,
-) {
-    let prior = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, color);
-    DrawTextW(
-        dc,
-        wide(text).as_ptr(),
-        -1,
-        rect,
-        format | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-    SelectObject(dc, prior);
-}
-
-pub unsafe fn list(parent: HWND, id: u16) -> HWND {
-    let list = child(
-        parent,
-        "SysListView32",
-        "",
-        WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
-        0,
-        id,
-    );
-    let flags = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP;
-    SendMessageW(
-        list,
-        LVM_SETEXTENDEDLISTVIEWSTYLE,
-        flags as usize,
-        flags as isize,
-    );
-    SendMessageW(list, LVM_SETBKCOLOR, 0, PANEL as isize);
-    SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, PANEL as isize);
-    list
-}
-
-pub unsafe fn selected(list: HWND) -> Vec<usize> {
-    let mut selection = Vec::new();
-    let mut index = -1isize;
-    loop {
-        index = SendMessageW(
-            list,
-            LVM_GETNEXTITEM,
-            index as usize,
-            LVNI_SELECTED as isize,
-        );
-        if index < 0 {
-            return selection;
-        }
-        selection.push(index as usize);
-    }
-}
-
-pub unsafe fn select(list: HWND, index: usize) {
-    let item = LVITEMW {
-        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-        state: LVIS_SELECTED | LVIS_FOCUSED,
-        ..Default::default()
-    };
-    SendMessageW(list, LVM_SETITEMSTATE, index, &item as *const _ as isize);
-    SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
-}
-
 pub unsafe fn button(parent: HWND, id: u16, title: &str) -> HWND {
     child(
         parent,
@@ -234,18 +124,9 @@ pub unsafe fn draw_button(item: &DRAWITEMSTRUCT, primary: bool) {
     } else {
         PANEL
     };
-    let pen = CreatePen(PS_SOLID, 1, if focused || primary { ROSE } else { BORDER });
-    let brush = CreateSolidBrush(bg);
-    let old_pen = SelectObject(item.hDC, pen);
-    let old_brush = SelectObject(item.hDC, brush);
-    let r = item.rcItem;
-    fill(item.hDC, &r, CANVAS);
-    let radius = scale(item.hwndItem, 8);
-    RoundRect(item.hDC, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(item.hDC, old_pen);
-    SelectObject(item.hDC, old_brush);
-    DeleteObject(brush);
-    DeleteObject(pen);
+    let border = if focused || primary { ROSE } else { BORDER };
+    fill(item.hDC, &item.rcItem, CANVAS);
+    rounded(item.hDC, item.rcItem, scale(item.hwndItem, 8), bg, border);
     let font = SendMessageW(item.hwndItem, WM_GETFONT, 0, 0) as HFONT;
     paint_text(
         item.hDC,
@@ -281,36 +162,6 @@ pub fn time_label(seconds: u64) -> String {
             "{:04}-{:02}-{:02}  {:02}:{:02}",
             local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
         )
-    }
-}
-
-pub unsafe fn column(list: HWND, index: usize, label: &str, width: i32) {
-    let mut title = wide(label);
-    let col = LVCOLUMNW {
-        mask: LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM,
-        cx: width,
-        pszText: title.as_mut_ptr(),
-        iSubItem: index as i32,
-        ..Default::default()
-    };
-    SendMessageW(list, LVM_INSERTCOLUMNW, index, &col as *const _ as isize);
-}
-
-pub unsafe fn row(list: HWND, index: usize, cells: &[&str]) {
-    for (column, text) in cells.iter().enumerate() {
-        let mut value = wide(text);
-        let item = LVITEMW {
-            mask: LVIF_TEXT,
-            iItem: index as i32,
-            iSubItem: column as i32,
-            pszText: value.as_mut_ptr(),
-            ..Default::default()
-        };
-        if column == 0 {
-            SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const _ as isize);
-        } else {
-            SendMessageW(list, LVM_SETITEMTEXTW, index, &item as *const _ as isize);
-        }
     }
 }
 

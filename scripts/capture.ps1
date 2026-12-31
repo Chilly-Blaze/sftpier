@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
     [string]$Binary = 'target/debug/sftpier.exe',
-    [ValidateSet('connections','resized','new','new-windows','new-key','password','advanced','probe-ok','probe-key','probe-fail','probe-jump','jump-edit','remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
+    [ValidateSet('connections','resized','new','new-windows','new-key','password','advanced','probe-ok','probe-key','probe-fail','probe-jump','jump-edit','remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom','terminal-search','terminal-zoom','terminal-scroll','terminal-restore')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
     [switch]$VerifyEdit,
@@ -254,28 +254,7 @@ try {
     }
     Start-Sleep -Milliseconds 780
     if ($View.StartsWith('terminal-')) {
-        $open = [Capture]::GetDlgItem($main, 135)
-        for ($attempt=0; $attempt -lt 80 -and ![Capture]::IsWindowVisible($open); $attempt++) {
-            Start-Sleep -Milliseconds 100
-        }
-        if (![Capture]::IsWindowVisible($open)) { throw 'Missing terminal button' }
-        [void][Capture]::SendMessage($open, 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
-        $terminal = [Capture]::GetDlgItem($main, 136)
-        if (!$terminal -or ![Capture]::IsWindowVisible($terminal)) { throw 'Missing terminal' }
-        if ($View -eq 'terminal-bottom') {
-            [void][Capture]::SendMessage([Capture]::GetDlgItem($terminal, 138), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
-        }
-        for ($attempt=0; $attempt -lt 100; $attempt++) {
-            $tree = [Capture]::Tree($main)
-            if ($tree.Contains('终端 · 已连接')) { break }
-            if ($tree.Contains('终端 · 连接失败')) { throw 'Terminal request failed. Start the fixture with --terminal.' }
-            Start-Sleep -Milliseconds 100
-        }
-        if (!$tree.Contains('终端 · 已连接')) { throw 'Timed out waiting for SSH shell' }
-        foreach ($ch in "pwd`rls`rcolors`rstty size`r".ToCharArray()) {
-            [void][Capture]::PostMessage($terminal, 0x102, [UIntPtr][int]$ch, [IntPtr]::Zero)
-        }
-        Start-Sleep -Milliseconds 550
+        & "$PSScriptRoot/verify/terminal.ps1" -Main $main -View $View
     }
     if ($View -eq 'filter') {
         $list = [Capture]::GetDlgItem($main, 100)

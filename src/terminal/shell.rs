@@ -1,5 +1,6 @@
 //! Each shell owns its SSH transport. Long SFTP operations must not hold
 //! the session lock needed for keystrokes, output or window-change requests.
+use super::Size;
 use crate::{
     config::Profile,
     remote::{self, Result, failure},
@@ -8,7 +9,6 @@ use ssh2::{Channel, ExtendedData, Session};
 use std::{
     io::{self, Read, Write},
     net::{Shutdown, TcpStream},
-    num::NonZeroU16,
     path::Path,
     sync::{
         Arc, OnceLock,
@@ -17,12 +17,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Size {
-    pub cols: NonZeroU16,
-    pub rows: NonZeroU16,
-}
 
 pub(super) enum Output {
     Ready,

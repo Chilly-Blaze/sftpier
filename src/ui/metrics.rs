@@ -86,23 +86,12 @@ fn usage(name: &str, value: Option<Usage>) -> (String, String) {
 }
 
 pub(super) unsafe fn draw_metrics(item: &DRAWITEMSTRUCT) {
-    let width = item.rcItem.right - item.rcItem.left;
-    let height = item.rcItem.bottom - item.rcItem.top;
-    let dc = CreateCompatibleDC(item.hDC);
-    if dc.is_null() {
-        return;
-    }
-    let bitmap = CreateCompatibleBitmap(item.hDC, width, height);
-    if bitmap.is_null() {
-        DeleteDC(dc);
-        return;
-    }
-    let previous = SelectObject(dc, bitmap);
-    let bounds = RECT {
-        right: width,
-        bottom: height,
-        ..Default::default()
-    };
+    buffered(item.hDC, item.rcItem, &mut |dc, bounds| {
+        draw_sample(item, dc, bounds)
+    });
+}
+
+unsafe fn draw_sample(item: &DRAWITEMSTRUCT, dc: HDC, bounds: RECT) {
     fill(dc, &bounds, PANEL);
     let border = CreateSolidBrush(BORDER);
     FrameRect(dc, &bounds, border);
@@ -153,20 +142,6 @@ pub(super) unsafe fn draw_metrics(item: &DRAWITEMSTRUCT) {
         );
         x += width;
     }
-    BitBlt(
-        item.hDC,
-        item.rcItem.left,
-        item.rcItem.top,
-        width,
-        height,
-        dc,
-        0,
-        0,
-        SRCCOPY,
-    );
-    SelectObject(dc, previous);
-    DeleteObject(bitmap);
-    DeleteDC(dc);
 }
 
 #[cfg(test)]

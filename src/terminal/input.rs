@@ -1,70 +1,13 @@
-use super::{Fonts, Input, Position, State, View, history::Snapshot};
-use crate::win::{invalidate, wide};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+//! Translate keyboard, wheel and pointer input into PTY bytes or a local selection.
+use super::{Fonts, Input, Position, State, View};
+use crate::win::invalidate;
 use windows_sys::Win32::{
     Foundation::*,
-    System::{DataExchange::*, Memory::*, Ole::CF_UNICODETEXT},
     UI::{
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::{GetClientRect, WHEEL_DELTA},
     },
 };
-
-pub(super) struct PendingCopy {
-    sequence: u32,
-    result: Receiver<ClipboardText>,
-}
-
-// Own the movable block until Windows accepts it, including when the
-// terminal closes or a newer selection supersedes an in-flight copy.
-struct ClipboardText(HGLOBAL);
-
-// Only an unlocked, uniquely owned allocation crosses the channel.
-unsafe impl Send for ClipboardText {}
-
-impl Drop for ClipboardText {
-    fn drop(&mut self) {
-        unsafe { GlobalFree(self.0) };
-    }
-}
-
-impl ClipboardText {
-    fn new(length: usize, units: impl Iterator<Item = u16>) -> Option<Self> {
-        if length <= 1 {
-            return None;
-        }
-        unsafe {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, length.checked_mul(2)?);
-            if handle.is_null() {
-                return None;
-            }
-            let text = Self(handle);
-            let data = GlobalLock(handle).cast::<u16>();
-            if data.is_null() {
-                return None;
-            }
-            for (index, unit) in units.take(length - 1).enumerate() {
-                data.add(index).write(unit);
-            }
-            data.add(length - 1).write(0);
-            GlobalUnlock(handle);
-            Some(text)
-        }
-    }
-
-    unsafe fn publish(self, hwnd: HWND) -> bool {
-        if OpenClipboard(hwnd) == 0 {
-            return false;
-        }
-        let success =
-            EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT.into(), self.0).is_null();
-        if success {
-            std::mem::forget(self);
-        }
-        CloseClipboard();
-        success
-    }
-}
 
 fn special_key(key: u16, application: bool, shift: bool) -> Option<&'static [u8]> {
     Some(match key {
@@ -197,10 +140,8 @@ impl View {
         self.send(hwnd, bytes);
     }
 
-    unsafe fn send(&mut self, hwnd: HWND, data: Vec<u8>) {
-        if let Some(shell) = &self.shell
-            && matches!(self.state, State::Running(_))
-        {
+    pub(super) unsafe fn send(&mut self, hwnd: HWND, data: Vec<u8>) {
+        if let Some(shell) = self.state.running() {
             self.selection = None;
             if let Some(search) = &mut self.search {
                 search.moved();
@@ -266,82 +207,5 @@ impl View {
     pub(super) fn selected(&self) -> Option<(Position, Position)> {
         let (a, b) = self.selection?;
         (a != b).then_some((a.min(b), a.max(b)))
-    }
-
-    pub(super) unsafe fn copy(&mut self, hwnd: HWND) {
-        let Some(((row, col), (end_row, end_col))) = self.selected() else {
-            return;
-        };
-        let screen = self.viewport.screen(&self.parser);
-        let value = screen.contents_between(row, col, end_row, end_col + 1);
-        self.pending_copy = None;
-        let units = wide(&value.replace('\n', "\r\n"));
-        if let Some(text) = ClipboardText::new(units.len(), units.into_iter())
-            && text.publish(hwnd)
-        {
-            self.selection = None;
-            invalidate(hwnd);
-        }
-    }
-
-    pub(super) unsafe fn copy_all(&mut self) {
-        if self.pending_copy.is_some() || !matches!(self.state, State::Running(_)) {
-            return;
-        }
-        let snapshot = Snapshot::new(&self.parser);
-        let (tx, result) = mpsc::channel();
-        self.pending_copy = Some(PendingCopy {
-            sequence: GetClipboardSequenceNumber(),
-            result,
-        });
-        std::thread::spawn(move || {
-            // Allocate the exact UTF-16 size without a second full copy.
-            if let Some(text) = ClipboardText::new(snapshot.unicode().count(), snapshot.unicode()) {
-                let _ = tx.send(text);
-            }
-        });
-    }
-
-    pub(super) unsafe fn finish_copy(&mut self, hwnd: HWND) {
-        let Some(copy) = &self.pending_copy else {
-            return;
-        };
-        match copy.result.try_recv() {
-            Ok(text) if copy.sequence == GetClipboardSequenceNumber() => {
-                text.publish(hwnd);
-            }
-            Err(TryRecvError::Empty) => return,
-            _ => {}
-        }
-        self.pending_copy = None;
-    }
-
-    pub(super) unsafe fn paste(&mut self, hwnd: HWND) {
-        if !matches!(self.state, State::Running(_)) || OpenClipboard(hwnd) == 0 {
-            return;
-        }
-        let handle = GetClipboardData(CF_UNICODETEXT.into());
-        if !handle.is_null() {
-            let data = GlobalLock(handle).cast::<u16>();
-            if !data.is_null() {
-                let units = std::slice::from_raw_parts(data, GlobalSize(handle) / 2);
-                let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-                let text = String::from_utf16_lossy(&units[..end]);
-                GlobalUnlock(handle);
-                let text = text
-                    .replace("\r\n", "\r")
-                    .replace('\n', "\r")
-                    .replace('\x1b', "");
-                if !text.is_empty() {
-                    let text = if self.parser.screen().bracketed_paste() {
-                        format!("\x1b[200~{text}\x1b[201~")
-                    } else {
-                        text
-                    };
-                    self.send(hwnd, text.into_bytes());
-                }
-            }
-        }
-        CloseClipboard();
     }
 }

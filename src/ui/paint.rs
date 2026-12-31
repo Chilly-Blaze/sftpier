@@ -82,23 +82,13 @@ impl App {
         let client = self.terminal.files(hwnd);
         self.terminal.draw_grip(hwnd, dc);
         if self.filtering {
-            let pen = CreatePen(PS_SOLID, 1, ROSE);
-            let brush = CreateSolidBrush(PANEL);
-            let old_pen = SelectObject(dc, pen);
-            let old_brush = SelectObject(dc, brush);
-            RoundRect(
-                dc,
-                client.right - s(320),
-                s(23),
-                client.right - s(28),
-                s(62),
-                s(39),
-                s(39),
-            );
-            SelectObject(dc, old_pen);
-            SelectObject(dc, old_brush);
-            DeleteObject(pen);
-            DeleteObject(brush);
+            let filter = RECT {
+                left: client.right - s(320),
+                top: s(23),
+                right: client.right - s(28),
+                bottom: s(62),
+            };
+            rounded(dc, filter, s(39), PANEL, ROSE);
         }
         let mut title = RECT {
             left: s(28),

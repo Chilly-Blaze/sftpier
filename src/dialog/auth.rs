@@ -83,13 +83,7 @@ unsafe fn default_hint(edit: HWND, font: HFONT) -> String {
     let path = remote::default_key()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let dc = GetDC(edit);
-    let old = SelectObject(dc, font);
-    let mut extent = SIZE::default();
-    let units = wide(&path);
-    GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32 - 1, &mut extent);
-    SelectObject(dc, old);
-    ReleaseDC(edit, dc);
+    let extent = measure(edit, font, &path);
     if !path.is_empty() && extent.cx <= scale(edit, WIDTH - 8) {
         return path;
     }

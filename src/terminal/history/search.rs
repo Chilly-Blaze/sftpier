@@ -1,6 +1,10 @@
-use super::{Parser, Replies, Screen, Viewport, basic_formatted_rows, basic_formatted_to_plain};
+use super::{Replies, Viewport};
 use crate::terminal::Position;
 use std::time::{Duration, Instant};
+use vt100::{
+    Parser, Screen,
+    capture::{basic_formatted_rows, basic_formatted_to_plain},
+};
 
 fn plain_len(row: &str) -> usize {
     basic_formatted_to_plain(row).map(str::len).sum()

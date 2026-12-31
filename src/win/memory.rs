@@ -26,6 +26,10 @@ impl Global {
         }
     }
 
+    pub(crate) fn handle(&self) -> HGLOBAL {
+        self.0
+    }
+
     /// Transfers ownership to a Windows API or STGMEDIUM.
     pub(crate) fn into_raw(self) -> HGLOBAL {
         ManuallyDrop::new(self).0
