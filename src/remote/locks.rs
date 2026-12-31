@@ -1,7 +1,8 @@
 //! Coordinate file operations between windows sharing the user's data directory.
 //! The authenticated host key also covers aliases and different jump routes.
-use super::{HashType, Platform, Remote, Result, failure};
+use super::{Platform, Remote, Result, failure};
 use sha2::{Digest, Sha256};
+use ssh2::HashType;
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},

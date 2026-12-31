@@ -1,29 +1,16 @@
 use super::*;
 use crate::{
-    config::Profile,
     file_io::{Hash, digest},
     remote::join,
 };
 use sha2::{Digest, Sha256};
 use std::io::Write;
-use zeroize::Zeroizing;
 
 #[test]
 #[ignore = "requires project-local loopback SFTP fixture"]
 fn unknown_files_keep_their_suffix_and_upload_changes() -> Result<()> {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".work")
-        .join(unique_id());
-    fs::create_dir(&base)?;
-    let profile = Profile::new(
-        "shared".into(),
-        "127.0.0.1".into(),
-        std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
-        "fixture".into(),
-        "/".into(),
-        Zeroizing::new("loopback-fixture".into()),
-        None,
-    )?;
+    let base = crate::test_support::sandbox()?;
+    let profile = crate::test_support::profile()?;
     let mut a = Remote::connect(&profile, &base)?;
     let b = Remote::connect(&profile, &base)?;
     let dir = join("/", &unique_id());
@@ -65,19 +52,8 @@ fn unknown_files_keep_their_suffix_and_upload_changes() -> Result<()> {
 #[test]
 #[ignore = "requires project-local loopback SFTP fixture"]
 fn concurrent_saves_publish_one_version_and_keep_the_other_copy() -> Result<()> {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".work")
-        .join(unique_id());
-    fs::create_dir(&base)?;
-    let profile = Profile::new(
-        "shared".into(),
-        "127.0.0.1".into(),
-        std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
-        "fixture".into(),
-        "/".into(),
-        Zeroizing::new("loopback-fixture".into()),
-        None,
-    )?;
+    let base = crate::test_support::sandbox()?;
+    let profile = crate::test_support::profile()?;
     let mut a = Remote::connect(&profile, &base)?;
     let mut b = Remote::connect(&profile, &base)?;
     let dir = join("/", &unique_id());
@@ -142,24 +118,8 @@ fn concurrent_saves_publish_one_version_and_keep_the_other_copy() -> Result<()> 
 #[test]
 #[ignore = "requires project-local loopback SFTP fixture"]
 fn edited_content_is_uploaded_conflicts_are_preserved_and_read_only_is_cleaned() {
-    let port = std::env::var("SFTPIER_FIXTURE_PORT")
-        .unwrap()
-        .parse()
-        .unwrap();
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".work")
-        .join(format!("edit-test-{}", std::process::id()));
-    fs::create_dir(&base).unwrap();
-    let profile = Profile::new(
-        "test".into(),
-        "127.0.0.1".into(),
-        port,
-        "fixture".into(),
-        "/".into(),
-        Zeroizing::new("loopback-fixture".into()),
-        None,
-    )
-    .unwrap();
+    let base = crate::test_support::sandbox().unwrap();
+    let profile = crate::test_support::profile().unwrap();
     let mut remote = Remote::connect(&profile, &base).unwrap();
     let name = format!("editing-{}.txt", std::process::id());
     let target = join("/", &name);

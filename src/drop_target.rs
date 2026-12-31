@@ -470,8 +470,8 @@ impl Staged {
         ));
         let files = names
             .iter()
-            .map(|entry| crate::transfer::local_child(&folder, &entry.name))
-            .collect::<crate::remote::Result<_>>()?;
+            .map(|entry| crate::filename::local_child(&folder, &entry.name))
+            .collect::<std::io::Result<_>>()?;
         std::fs::create_dir(&folder)?;
         Ok(Self { folder, files })
     }

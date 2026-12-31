@@ -1,7 +1,8 @@
 //! Cancellable, bounded I/O and length-prefixed JSON frames for a local pipe.
 use crate::{
+    remote::exec,
     remote::{Result, failure},
-    transfer::{Stop, exec},
+    transfer::Stop,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{

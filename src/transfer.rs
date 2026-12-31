@@ -2,9 +2,7 @@
 //! locks, and cleanup journal each have one explicit lifetime.
 mod archive;
 mod cleanup;
-mod control;
 mod copy;
-mod exec;
 mod local;
 mod peer;
 mod plan;
@@ -13,9 +11,8 @@ mod progress;
 mod tests;
 mod upload;
 
-pub(crate) use control::Stop;
-pub(crate) use exec::try_remove_directory;
-pub(crate) use local::{local_child, remove_staging};
+pub(crate) use crate::remote::control::Stop;
+pub(crate) use local::remove_staging;
 pub(crate) use progress::{Phase, Progress, Route};
 
 use crate::remote::{Entry, Remote, Result, failure};
@@ -32,6 +29,14 @@ pub enum CollisionChoice {
     Rename(String),
     Cancel,
 }
+
+pub(crate) struct Collision<'a> {
+    pub name: &'a str,
+    pub overwrite: bool,
+    pub directory: bool,
+}
+
+type Resolve<'a> = dyn FnMut(Collision<'_>) -> Result<CollisionChoice> + 'a;
 
 pub enum Transfer {
     Send {
@@ -59,6 +64,7 @@ pub fn run(
     transfer: Transfer,
     stop: &Stop,
     mut report: impl FnMut(Progress),
+    resolve: &mut Resolve,
 ) -> Result<usize> {
     let _binding = stop.attach(remote)?;
     let result = stop.reconnect(remote).and_then(|()| {
@@ -74,7 +80,9 @@ pub fn run(
             Transfer::Receive { pipe, target } => {
                 return peer::receive(remote, pipe, target, stop, &mut progress);
             }
-            Transfer::Upload { paths, target } => Plan::upload(remote, paths, &target, stop)?,
+            Transfer::Upload { paths, target } => {
+                Plan::upload(remote, paths, &target, stop, resolve)?
+            }
             Transfer::Download {
                 entries,
                 source,

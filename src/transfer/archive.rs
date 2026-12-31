@@ -4,10 +4,10 @@ mod ustar;
 use super::{
     Phase, Progress, Reporter, Stop,
     cleanup::clean_remote,
-    exec::{Exec, quoted},
     local::{mode, remove_staging, set_windows_attributes, timestamp},
     plan::Item,
 };
+use crate::remote::{command::quoted, exec::Exec};
 use crate::{
     config::Platform,
     file_io::CHUNK,

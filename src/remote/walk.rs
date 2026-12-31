@@ -1,8 +1,17 @@
 //! Pre-order traversal for operations that cannot skip unrepresentable names.
 //! A directory is always rechecked with LSTAT before descent, never followed as a link.
-use super::{Remote, Result, failure, join, require_leaf};
+use super::{Remote, Result, failure, join};
+use crate::filename::require_leaf;
 use ssh2::FileStat;
 use std::path::Path;
+
+/// Batch planning reuses complete READDIR records. A direct copy opens files
+/// immediately and must first recheck the kind and metadata of each source.
+#[derive(Clone, Copy)]
+pub(crate) enum MetadataSource {
+    Listing,
+    Refresh,
+}
 
 pub(crate) const MAX_DEPTH: usize = 256;
 
@@ -20,6 +29,7 @@ impl Remote {
         &self,
         base: &str,
         root: String,
+        metadata: MetadataSource,
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut dyn FnMut(&str, &str, FileStat) -> Result<()>,
     ) -> Result<()> {
@@ -30,8 +40,12 @@ impl Remote {
             check_depth(depth)?;
             let source = join(base, &relative);
             // A complete file record saves one network round trip per file.
-            let stat = match listed {
-                Some(s) if s.is_file() && s.size.is_some() && s.mtime.is_some() => s,
+            let stat = match (metadata, listed) {
+                (MetadataSource::Listing, Some(s))
+                    if s.is_file() && s.size.is_some() && s.mtime.is_some() =>
+                {
+                    s
+                }
                 _ => self.sftp.lstat(Path::new(&source))?,
             };
             let dir = stat.is_dir();

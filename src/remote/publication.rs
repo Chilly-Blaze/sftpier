@@ -40,6 +40,29 @@ impl Version {
 }
 
 impl Remote {
+    /// Restore only permissions and timestamps. Passing a source FileStat to
+    /// SETSTAT unchanged could truncate a new file or change its ownership.
+    pub(crate) fn set_attributes(
+        &self,
+        path: &Path,
+        mode: Option<u32>,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+    ) -> Result<()> {
+        self.sftp.setstat(
+            path,
+            FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: mode.map(|m| m & 0o777),
+                atime,
+                mtime,
+            },
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn inspect(&self, path: &str) -> Result<Option<FileStat>> {
         match self.sftp.lstat(Path::new(path)) {
             Ok(stat) => Ok(Some(stat)),

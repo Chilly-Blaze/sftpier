@@ -5,13 +5,17 @@ mod dialog;
 mod drop_target;
 mod editor;
 mod file_io;
+mod filename;
 mod monitor;
 mod remote;
 mod storage;
 mod terminal;
+#[cfg(test)]
+mod test_support;
 mod transfer;
 mod ui;
 mod win;
+mod worker;
 
 fn main() {
     if let Err(error) = ui::run() {

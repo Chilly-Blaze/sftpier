@@ -8,9 +8,9 @@ mod watch;
 
 use crate::{
     file_io::copy_hashed,
+    filename::{local_child, require_windows_leaf},
     remote::{Remote, Result, Stamp, Version, failure},
     storage::{atomic_json, unique_id},
-    transfer::local_child,
 };
 use serde::Serialize;
 use shell::EditorProcess;
@@ -181,7 +181,7 @@ impl Editing {
 fn working_file(folder: &Path, name: &str, marker: &str) -> Result<PathBuf> {
     let contents = folder.join("file");
     fs::create_dir(&contents)?;
-    local_child(&contents, name)?;
+    require_windows_leaf(name)?;
     let original = Path::new(name);
     let stem = original
         .file_stem()
@@ -193,7 +193,7 @@ fn working_file(folder: &Path, name: &str, marker: &str) -> Result<PathBuf> {
         Some(ext) => format!("{stem} [{marker}].{ext}"),
         None => format!("[{marker}] {name}"),
     };
-    local_child(&contents, &local_name)
+    Ok(local_child(&contents, &local_name)?)
 }
 
 fn download(remote: &Remote, path: &str, file: &Path) -> Result<Revision> {

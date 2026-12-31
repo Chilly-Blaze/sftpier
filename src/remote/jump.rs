@@ -1,6 +1,7 @@
 //! libssh2 takes a socket, not a Channel. Adapt each direct-tcpip channel to
 //! a connected socket pair, retaining the parent session for the child's lifetime.
-use super::{Endpoint, Result, failure};
+use super::{Result, failure};
+use crate::config::Endpoint;
 use ssh2::{BlockDirections, Channel, Session};
 use std::{
     io::{self, Read, Write},

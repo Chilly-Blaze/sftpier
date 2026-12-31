@@ -1,7 +1,8 @@
 //! Resolve conflicts, reserve all roots, then build a pre-order copy plan.
 //! The lock is owned by the plan until publication or rollback finishes.
-use super::{Stop, local::local_child, upload};
-use crate::remote::{Entry, Remote, Result, check_depth, failure, join, valid_leaf};
+use super::{Resolve, Stop, upload};
+use crate::filename::{local_child, valid_leaf};
+use crate::remote::{Entry, MetadataSource, Remote, Result, check_depth, failure, join};
 use ssh2::FileStat;
 use std::{
     collections::BTreeSet,
@@ -79,6 +80,7 @@ impl Plan {
         paths: Vec<PathBuf>,
         target: &str,
         stop: &Stop,
+        resolve: &mut Resolve,
     ) -> Result<Self> {
         let mut locks = remote.locks()?;
         let mut roots = Vec::new();
@@ -92,7 +94,7 @@ impl Plan {
                 .filter(|s| valid_leaf(s))
                 .ok_or_else(|| failure(format!("无法上传此名称：{}", local.display())))?;
             let (dest, replacement) =
-                upload::destination(remote, target, leaf, &local, &mut names, stop)?;
+                upload::destination(remote, target, leaf, &local, &mut names, stop, resolve)?;
             locks.local_tree(&local)?.tree(&dest);
             if let Some(pending) = replacement {
                 locks.tree(&pending.target);
@@ -132,6 +134,7 @@ impl Plan {
             remote.walk(
                 source,
                 entry.name,
+                MetadataSource::Listing,
                 &mut || Ok(stop.check()?),
                 &mut |relative, path, stat| {
                     // Every parent has already passed Windows leaf validation.

@@ -8,7 +8,6 @@ use super::{
     stream, upload,
 };
 use crate::remote::{Remote, Result};
-use ssh2::FileStat;
 use std::{
     fs::{self, File},
     path::Path,
@@ -120,16 +119,11 @@ fn restore(remote: &Remote, item: &Item, replacements: &upload::Replacements) ->
                 .get(path)
                 .and_then(|p| p.before.mode)
                 .unwrap_or_else(|| mode(meta));
-            remote.sftp.setstat(
+            remote.set_attributes(
                 Path::new(path),
-                FileStat {
-                    size: None,
-                    uid: None,
-                    gid: None,
-                    perm: Some(permissions),
-                    atime: timestamp(meta.accessed()),
-                    mtime: timestamp(meta.modified()),
-                },
+                Some(permissions),
+                timestamp(meta.accessed()),
+                timestamp(meta.modified()),
             )?;
         }
         Item::Download { local, stat, .. } => set_windows_attributes(local, stat)?,

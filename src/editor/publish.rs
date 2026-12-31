@@ -3,7 +3,8 @@
 use super::{Editing, Recovery, Save, Update, watch::Revision};
 use crate::{
     file_io::{Hash, copy_hashed},
-    remote::{Remote, Result, Stamp, Version, failure, join, parent, require_leaf},
+    filename::require_leaf,
+    remote::{Remote, Result, Stamp, Version, failure, join, parent},
     storage::unique_id,
 };
 use std::{fs::File, path::Path};
@@ -90,17 +91,7 @@ impl Editing {
         expected: Version,
         mode: Option<u32>,
     ) -> Result<Publication> {
-        remote.sftp.setstat(
-            Path::new(temp),
-            ssh2::FileStat {
-                size: None,
-                uid: None,
-                gid: None,
-                perm: mode,
-                atime: None,
-                mtime: None,
-            },
-        )?;
+        remote.set_attributes(Path::new(temp), mode, None, None)?;
         let stamp = Stamp::from(&remote.sftp.lstat(Path::new(temp))?);
         let source = &self.recovery.remote;
         if let Save::As(name) = &self.save {

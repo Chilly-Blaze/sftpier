@@ -1,9 +1,10 @@
 //! Resolve collisions before transferring any data. Never truncate an existing
 //! file: stage replacements next to their targets and publish only after success.
-use super::{CollisionChoice, Stop, cleanup::Journal};
+use super::{Collision, CollisionChoice, Resolve, Stop, cleanup::Journal};
 use crate::{
     config::Platform,
-    remote::{Remote, Result, Version, failure, join, require_leaf},
+    filename::require_leaf,
+    remote::{Remote, Result, Version, failure, join},
     storage::unique_id,
 };
 use std::{
@@ -43,6 +44,7 @@ pub(super) fn destination(
     local: &Path,
     names: &mut BTreeSet<String>,
     stop: &Stop,
+    resolve: &mut Resolve,
 ) -> Result<(String, Option<Replacement>)> {
     let meta = fs::symlink_metadata(local)?;
     let mut name = leaf.to_owned();
@@ -80,7 +82,11 @@ pub(super) fn destination(
                 _ => None,
             }
         };
-        match remote.upload_conflict(&name, before.is_some(), meta.is_dir(), stop)? {
+        match resolve(Collision {
+            name: &name,
+            overwrite: before.is_some(),
+            directory: meta.is_dir(),
+        })? {
             CollisionChoice::Cancel => return Err(failure("传输已取消。")),
             CollisionChoice::Rename(next) => name = next,
             CollisionChoice::Overwrite => {

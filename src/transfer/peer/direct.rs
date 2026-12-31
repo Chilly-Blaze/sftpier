@@ -3,9 +3,9 @@
 use super::{Endpoint, Link, Plan};
 use crate::{
     config::Platform,
+    remote::exec::Exec,
     remote::{Remote, Result, failure, join},
     storage::unique_id,
-    transfer::exec::Exec,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{io::Write, path::Path, time::Duration};

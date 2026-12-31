@@ -296,8 +296,7 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
         None,
         &|_, controls, _| {
             let name = text(controls[0]);
-            crate::remote::require_leaf(&name)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            crate::filename::require_leaf(&name)?;
             result.replace(Some(name));
             Ok(())
         },
@@ -305,12 +304,12 @@ pub unsafe fn name(owner: HWND, title: &str, value: &str) -> Option<String> {
     result.into_inner()
 }
 
-pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> remote::Command {
+pub unsafe fn conflict(owner: HWND, name: &str, overwrite: bool) -> crate::worker::Command {
     use crate::transfer::CollisionChoice;
     match collision(owner, name, overwrite, false, false) {
-        CollisionChoice::Rename(new_name) => remote::Command::ResolveEdit(Some(new_name)),
-        CollisionChoice::Overwrite => remote::Command::ResolveEdit(None),
-        CollisionChoice::Cancel => remote::Command::KeepEdit,
+        CollisionChoice::Rename(new_name) => crate::worker::Command::ResolveEdit(Some(new_name)),
+        CollisionChoice::Overwrite => crate::worker::Command::ResolveEdit(None),
+        CollisionChoice::Cancel => crate::worker::Command::KeepEdit,
     }
 }
 
@@ -336,7 +335,7 @@ pub unsafe fn collision(
             } else {
                 "另存名称"
             },
-            remote::copy_name(name, directory, 1),
+            crate::filename::copy_name(name, directory, 1),
             Field::Text,
         )],
         None,
@@ -347,7 +346,7 @@ pub unsafe fn collision(
         }),
         &|_, controls, _| {
             let new_name = text(controls[0]);
-            remote::require_leaf(&new_name).map_err(io::Error::other)?;
+            crate::filename::require_leaf(&new_name)?;
             if new_name == name {
                 return Err(io::Error::other("请输入与原文件不同的名称。"));
             }

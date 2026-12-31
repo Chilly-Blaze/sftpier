@@ -1,11 +1,7 @@
 //! Bounded rollback. Only remove paths created exclusively by this transfer.
 //! Preserve the original failure even if a remote cleanup also fails.
-use super::{
-    Reporter, Stop,
-    exec::{self, Exec},
-    local::remove_local_file,
-    plan::Item,
-};
+use super::{Reporter, Stop, local::remove_local_file, plan::Item};
+use crate::remote::{command, exec::Exec};
 use crate::{
     config::Platform,
     remote::{Remote, Result, failure},
@@ -176,11 +172,11 @@ fn cleanup_command(remote: &Remote, stage: &str, stop: &Stop) -> Result<()> {
     let (program, command) = match remote.platform {
         Platform::Linux => (
             "rm",
-            format!("rm -rf -- {}", exec::quoted(remote.platform, stage)?),
+            format!("rm -rf -- {}", command::quoted(remote.platform, stage)?),
         ),
         Platform::Windows => (
             "Remove-Item",
-            exec::windows_remove_command(stage, None)
+            command::windows_remove_command(stage, None)
                 .ok_or_else(|| failure("路径需要 SFTP 清理。"))?,
         ),
     };

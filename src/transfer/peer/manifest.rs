@@ -1,8 +1,9 @@
 //! The on-wire plan preserves compatibility between different SftPier versions.
 use crate::{
     config::Platform,
-    remote::{Remote, Result, failure, join, require_leaf},
-    transfer::{Phase, Reporter, Stop, local_child},
+    filename::{require_leaf, require_windows_leaf},
+    remote::{MetadataSource, Remote, Result, failure, join},
+    transfer::{Phase, Reporter, Stop},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
@@ -65,21 +66,27 @@ impl Plan {
         let lock = locks.lock()?;
         let mut nodes = Vec::new();
         for name in names {
-            remote.walk(&source, name, check, &mut |relative, _, stat| {
-                let dir = stat.is_dir();
-                nodes.push(Node {
-                    path: relative.into(),
-                    size: if dir {
-                        0
-                    } else {
-                        stat.size.ok_or_else(|| failure("无法读取文件大小。"))?
-                    },
-                    dir,
-                    mode: stat.perm.map(|m| m & 0o777),
-                    modified: stat.mtime,
-                });
-                Ok(())
-            })?;
+            remote.walk(
+                &source,
+                name,
+                MetadataSource::Listing,
+                check,
+                &mut |relative, _, stat| {
+                    let dir = stat.is_dir();
+                    nodes.push(Node {
+                        path: relative.into(),
+                        size: if dir {
+                            0
+                        } else {
+                            stat.size.ok_or_else(|| failure("无法读取文件大小。"))?
+                        },
+                        dir,
+                        mode: stat.perm.map(|m| m & 0o777),
+                        modified: stat.mtime,
+                    });
+                    Ok(())
+                },
+            )?;
         }
         Ok((
             Self {
@@ -104,7 +111,7 @@ impl Plan {
             for part in node.path.split('/') {
                 require_leaf(part)?;
                 if remote.platform == Platform::Windows {
-                    local_child(Path::new(""), part)?;
+                    require_windows_leaf(part)?;
                 }
             }
         }
@@ -141,17 +148,6 @@ impl Node {
     }
 
     pub(super) fn restore(&self, remote: &Remote, path: &Path) -> Result<()> {
-        remote.sftp.setstat(
-            path,
-            FileStat {
-                size: None,
-                uid: None,
-                gid: None,
-                perm: self.mode,
-                atime: self.modified,
-                mtime: self.modified,
-            },
-        )?;
-        Ok(())
+        remote.set_attributes(path, self.mode, self.modified, self.modified)
     }
 }

@@ -4,9 +4,10 @@ use crate::{
     config::{Platform, Profile, Profiles},
     dialog,
     monitor::{Monitor, Usage},
-    remote::{self, Command, Directory, Event, Mutation, Worker},
+    remote::{self, Directory, Mutation},
     terminal,
     win::*,
+    worker::{Command, Event, Worker},
 };
 use crate::{
     drop_target,

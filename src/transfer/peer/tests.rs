@@ -2,12 +2,13 @@ use super::Link;
 use crate::{
     remote::{Remote, Result, join},
     storage::unique_id,
-    transfer::{Route, Stop, Transfer, archive, run},
+    test_support::run,
+    transfer::{Route, Stop, Transfer, archive},
 };
 use std::{
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 
@@ -40,19 +41,8 @@ fn relay_preserves_mixed_selection_and_rolls_back_cancellation() -> Result<()> {
 
 fn check_relay(extra: usize) -> Result<()> {
     let packed = extra > 0 && std::env::var("SFTPIER_FIXTURE_TAR").as_deref() == Ok("ok");
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(".work")
-        .join(unique_id());
-    fs::create_dir(&base)?;
-    let profile = crate::config::Profile::new(
-        "peer".into(),
-        "127.0.0.1".into(),
-        std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
-        "fixture".into(),
-        "/".into(),
-        zeroize::Zeroizing::new("loopback-fixture".into()),
-        None,
-    )?;
+    let base = crate::test_support::sandbox()?;
+    let profile = crate::test_support::profile()?;
     let mut reader = Remote::connect(&profile, &base)?;
     let mut writer = Remote::connect(&profile, &base)?;
     let source = join("/", &unique_id());

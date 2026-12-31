@@ -1,5 +1,7 @@
+mod files;
 use super::*;
 use crate::remote::join;
+use crate::test_support::run;
 use std::{
     fs,
     io::Read,
@@ -99,15 +101,7 @@ fn delayed_archive() -> Result<(PathBuf, Remote, String)> {
     for index in 1..32 {
         fs::write(source.join(format!("{index:02}")), [index as u8])?;
     }
-    let profile = crate::config::Profile::new(
-        "fixture".into(),
-        "127.0.0.1".into(),
-        std::env::var("SFTPIER_FIXTURE_PORT")?.parse()?,
-        "fixture".into(),
-        "/".into(),
-        zeroize::Zeroizing::new("loopback-fixture".into()),
-        None,
-    )?;
+    let profile = crate::test_support::profile()?;
     let remote = Remote::connect(&profile, &base)?;
     Ok((base, remote, name))
 }
@@ -161,10 +155,6 @@ fn cancelling_sftp_cleanup_preserves_the_original_error() -> Result<()> {
 #[test]
 #[ignore = "requires project-local loopback SFTP fixture"]
 fn large_directory_streaming_or_sftp_fallback() {
-    let port = std::env::var("SFTPIER_FIXTURE_PORT")
-        .unwrap()
-        .parse()
-        .unwrap();
     let fast = std::env::var("SFTPIER_FIXTURE_TAR").as_deref() == Ok("ok");
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(".work")
@@ -182,16 +172,7 @@ fn large_directory_streaming_or_sftp_fallback() {
         )
         .unwrap();
     }
-    let profile = crate::config::Profile::new(
-        "test".into(),
-        "127.0.0.1".into(),
-        port,
-        "fixture".into(),
-        "/".into(),
-        zeroize::Zeroizing::new("loopback-fixture".into()),
-        None,
-    )
-    .unwrap();
+    let profile = crate::test_support::profile().unwrap();
     let mut remote = Remote::connect(&profile, &base).unwrap();
     let stop = Stop::default();
     let mut last = None;
@@ -253,66 +234,4 @@ fn large_directory_streaming_or_sftp_fallback() {
     }
     remote.delete_tree(&join("/", &name), 0).unwrap();
     fs::remove_dir_all(base).unwrap();
-}
-
-#[test]
-fn windows_removal_requires_the_marker_and_uses_literal_paths() -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    for path in [
-        "/",
-        "/D:",
-        "/D:/",
-        "/D:/../folder",
-        "/D:/x:stream",
-        "/relative",
-    ] {
-        assert!(exec::windows_remove_command(path, None).is_none(), "{path}");
-    }
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let base = workspace.join(".work").join(crate::storage::unique_id());
-    fs::create_dir_all(&base)?;
-    let folder = base.join("项目 [1] O'Neil $test");
-    fs::create_dir(&folder)?;
-    fs::write(folder.join("child.txt"), b"data")?;
-    let sibling = base.join("项目 1 O'Neil $test");
-    fs::create_dir(&sibling)?;
-    let marker = ".sftpier-test.check";
-    let path = crate::remote::windows_path(folder.to_str().unwrap());
-    let command = exec::windows_remove_command(&path, Some(marker)).unwrap();
-    let run = || {
-        let mut args = command.split_ascii_whitespace();
-        Command::new(args.next().unwrap())
-            .args(args)
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .output()
-    };
-    assert_eq!(run()?.stdout, b"skip");
-    assert!(folder.is_dir());
-    fs::write(folder.join(marker), b"")?;
-    let result = run()?;
-    assert!(result.status.success(), "{result:?}");
-    assert!(!folder.try_exists()?);
-    fs::remove_dir(sibling)?;
-    fs::remove_dir(base)?;
-    Ok(())
-}
-
-#[test]
-fn windows_names_cannot_escape_download_target() {
-    for name in [
-        "..",
-        "x/y",
-        "x\\y",
-        "file:stream",
-        "NUL.txt",
-        "com¹.txt",
-        "trailing.",
-    ] {
-        assert!(local_child(Path::new("place"), name).is_err(), "{name}");
-    }
-    assert_eq!(
-        local_child(Path::new("place"), "项目.txt").unwrap(),
-        Path::new("place").join("项目.txt")
-    );
 }

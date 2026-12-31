@@ -43,7 +43,7 @@ impl Stop {
         }
     }
 
-    pub(super) fn forced(&self) -> bool {
+    pub(crate) fn forced(&self) -> bool {
         self.0.forced.load(Ordering::Relaxed)
     }
 
@@ -54,12 +54,12 @@ impl Stop {
         Ok(())
     }
 
-    pub(super) fn attach(&self, remote: &Remote) -> Result<Binding<'_>> {
+    pub(crate) fn attach(&self, remote: &Remote) -> Result<Binding<'_>> {
         self.bind(remote)?;
         Ok(Binding(self))
     }
 
-    pub(super) fn reconnect(&self, remote: &mut Remote) -> Result<()> {
+    pub(crate) fn reconnect(&self, remote: &mut Remote) -> Result<()> {
         remote.ensure_connected_if(|| Ok(self.check()?))?;
         self.bind(remote)
     }
@@ -69,7 +69,7 @@ impl Stop {
     }
 }
 
-pub(super) struct Binding<'a>(&'a Stop);
+pub(crate) struct Binding<'a>(&'a Stop);
 
 impl Drop for Binding<'_> {
     fn drop(&mut self) {

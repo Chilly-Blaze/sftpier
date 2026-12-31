@@ -1,174 +1,22 @@
 //! Drive libssh2 exec channels with a progress-based timeout. A stalled
 //! channel must never put the session back into blocking mode during Drop.
-use super::{Stop, local::valid_windows_leaf};
-use crate::config::Platform;
-use crate::remote::{Remote, Result, failure, join, valid_leaf};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use super::control::Stop;
+use super::{Remote, Result, failure};
 use ssh2::{BlockDirections, Channel, ExtendedData, Session};
 use std::os::windows::io::AsRawSocket;
 use std::{
     io::{self, Read, Write},
-    path::Path,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::Networking::WinSock::{
     POLLRDNORM, POLLWRNORM, WSAGetLastError, WSAPOLLFD, WSAPoll,
 };
 
-pub(super) const IDLE_LIMIT: Duration = Duration::from_secs(120);
+pub(crate) const IDLE_LIMIT: Duration = Duration::from_secs(120);
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 const POLL_MS: i32 = 50;
 
-pub(super) fn quoted(platform: Platform, path: &str) -> Result<String> {
-    match platform {
-        Platform::Linux => Ok(format!("'{}'", path.replace('\'', "'\\''"))),
-        Platform::Windows => {
-            // Windows OpenSSH can use either cmd.exe or PowerShell as its shell.
-            let path = path.strip_prefix('/').unwrap_or(path);
-            if path.is_empty()
-                || !path
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || "-_. :/".contains(c))
-            {
-                return Err(failure("路径需要 SFTP 传输。"));
-            }
-            Ok(format!("\"{path}\""))
-        }
-    }
-}
-
-pub(super) fn windows_remove_command(path: &str, marker: Option<&str>) -> Option<String> {
-    // SFTP spells drive paths as /D:/folder. Never resolve a relative path
-    // against the shell's working directory or remove a drive root.
-    let path = path.strip_prefix('/').unwrap_or(path);
-    let (drive, tail) = path.split_once(":/")?;
-    if drive.len() != 1
-        || !drive.as_bytes()[0].is_ascii_alphabetic()
-        || !tail.split('/').all(valid_windows_leaf)
-    {
-        return None;
-    }
-    // Keep the path out of PowerShell syntax, including typographic quotes.
-    let data = STANDARD.encode(path.replace('/', "\\"));
-    let guard = marker.map_or_else(String::new, |name| {
-        format!(
-            r#"if (-not [IO.File]::Exists("$path\{name}")) {{ [Console]::Write('skip'); exit 0 }}"#
-        )
-    });
-    let script = format!(
-        r#"$ErrorActionPreference='Stop'
-$ProgressPreference='SilentlyContinue'
-$path=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{data}'))
-{guard}
-try {{
-    Remove-Item -LiteralPath $path -Recurse -Force
-}} catch {{
-    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-    [Console]::Write($_.Exception.Message)
-    exit 1
-}}"#
-    );
-    let encoded = STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let command =
-        format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}");
-    (command.len() <= 8000).then_some(command)
-}
-
-// SFTP and the shell may expose different roots. Require the shell to see
-// the exclusive marker inside the directory selected for deletion.
-pub(crate) fn try_remove_directory(
-    remote: &Remote,
-    path: &str,
-    mut tick: impl FnMut(),
-) -> Result<bool> {
-    if !path.starts_with('/') || !path[1..].split('/').all(valid_leaf) {
-        return Ok(false);
-    }
-    let name = format!(".sftpier-{}.check", crate::storage::unique_id());
-    let marker = join(path, &name);
-    let (program, command) = match remote.platform {
-        Platform::Linux => (
-            "rm",
-            format!(
-                "if test -f {}; then rm -rf -- {} 2>&1; else printf skip; fi",
-                quoted(remote.platform, &marker)?,
-                quoted(remote.platform, path)?,
-            ),
-        ),
-        Platform::Windows => {
-            let Some(command) = windows_remove_command(path, Some(&name)) else {
-                return Ok(false);
-            };
-            ("Remove-Item", command)
-        }
-    };
-    let mut file = match remote.exclusive(&marker, 0o600) {
-        Ok(file) => file,
-        Err(e)
-            if e.downcast_ref::<ssh2::Error>()
-                .is_some_and(|e| matches!(e.code(), ssh2::ErrorCode::SFTP(_))) =>
-        {
-            return Ok(false);
-        }
-        Err(e) => return Err(e),
-    };
-    let result = (|| {
-        file.close()?;
-        let stop = Stop::default();
-        let mut channel = match Exec::open(remote, &stop, &command) {
-            Ok(channel) => channel,
-            Err(e)
-                if !remote.interrupted()
-                    && e.downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::Other) =>
-            {
-                return Ok(false);
-            }
-            Err(e) => return Err(e),
-        };
-        channel.require_process_exit();
-        let mut output = [0; 1024];
-        let mut diagnostic = Vec::new();
-        loop {
-            let n = channel.read_with(&mut output, || {
-                tick();
-                Ok(())
-            })?;
-            if n == 0 {
-                break;
-            }
-            let keep = n.min(output.len() - diagnostic.len());
-            diagnostic.extend_from_slice(&output[..keep]);
-        }
-        channel.close(program).map_err(|e| {
-            let detail = String::from_utf8_lossy(&diagnostic);
-            let detail = detail.trim();
-            if detail.is_empty() {
-                failure(format!("{e}\n{path}"))
-            } else {
-                failure(format!("{detail}\n{path}：{e}"))
-            }
-        })?;
-        if diagnostic == b"skip" {
-            return Ok(false);
-        }
-        if remote.exists(path)? {
-            return Err(failure(format!("删除后远程目录仍存在：{path}")));
-        }
-        Ok(true)
-    })();
-    if !matches!(result, Ok(true)) && !remote.interrupted() {
-        let _ = remote.sftp.unlink(Path::new(&marker));
-    }
-    result
-}
-
-pub(super) struct Exec<'a> {
+pub(crate) struct Exec<'a> {
     remote: &'a Remote,
     channel: Option<Channel>,
     stop: &'a Stop,
@@ -182,7 +30,7 @@ pub(super) struct Exec<'a> {
 }
 
 impl<'a> Exec<'a> {
-    pub(super) fn open(remote: &'a Remote, stop: &'a Stop, command: &str) -> Result<Self> {
+    pub(crate) fn open(remote: &'a Remote, stop: &'a Stop, command: &str) -> Result<Self> {
         #[cfg(test)]
         let limit = Self::fixture_idle_limit();
         #[cfg(not(test))]
@@ -190,7 +38,7 @@ impl<'a> Exec<'a> {
         Self::open_with_limit(remote, stop, command, limit, false)
     }
 
-    pub(super) fn open_cleanup(remote: &'a Remote, stop: &'a Stop, command: &str) -> Result<Self> {
+    pub(crate) fn open_cleanup(remote: &'a Remote, stop: &'a Stop, command: &str) -> Result<Self> {
         Self::open_with_limit(remote, stop, command, Duration::from_secs(3), true)
     }
 
@@ -273,16 +121,16 @@ impl<'a> Exec<'a> {
         Ok(())
     }
 
-    pub(super) fn send_eof(&mut self) -> Result<()> {
+    pub(crate) fn send_eof(&mut self) -> Result<()> {
         self.retry_channel(Channel::send_eof)?;
         Ok(())
     }
 
-    pub(super) fn require_process_exit(&mut self) {
+    pub(crate) fn require_process_exit(&mut self) {
         self.require_exit = true;
     }
 
-    pub(super) fn set_idle_limit(&mut self, limit: Duration) {
+    pub(crate) fn set_idle_limit(&mut self, limit: Duration) {
         self.idle_limit = limit;
         self.last = Instant::now();
     }
@@ -297,7 +145,7 @@ impl<'a> Exec<'a> {
 
     // A partial input can still be consumed after a channel-close request.
     // Give the process a short chance to exit on EOF before considering cleanup.
-    pub(super) fn abort_input(mut self) {
+    pub(crate) fn abort_input(mut self) {
         self.was_cancelled = self.stop.cancelled();
         self.last = Instant::now();
         self.deadline = Some(Instant::now() + CLOSE_LIMIT);
@@ -321,7 +169,7 @@ impl<'a> Exec<'a> {
         }
     }
 
-    pub(super) fn finish_input(mut self, program: &str) -> Result<()> {
+    pub(crate) fn finish_input(mut self, program: &str) -> Result<()> {
         if let Err(error) = self.send_eof() {
             self.abort_input();
             return Err(error);
@@ -333,7 +181,7 @@ impl<'a> Exec<'a> {
         self.close(program)
     }
 
-    pub(super) fn close(mut self, program: &str) -> Result<()> {
+    pub(crate) fn close(mut self, program: &str) -> Result<()> {
         self.retry_channel(Channel::wait_close)?;
         self.closed = true;
         let channel = self.channel.as_ref().unwrap();
@@ -349,7 +197,7 @@ impl<'a> Exec<'a> {
 }
 
 impl Exec<'_> {
-    pub(super) fn read_with(
+    pub(crate) fn read_with(
         &mut self,
         buf: &mut [u8],
         mut check: impl FnMut() -> io::Result<()>,
