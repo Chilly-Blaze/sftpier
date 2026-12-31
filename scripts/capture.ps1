@@ -118,15 +118,16 @@ function Save-WindowImage([IntPtr]$handle, [string]$FileName) {
 }
 
 [void][Capture]::SetThreadDpiAwarenessContext([IntPtr](-4))
-$binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $appArguments = @('--verify-ui')
 if ($View -in 'remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
+    if (!$PSBoundParameters.ContainsKey('Binary')) { $Binary = 'target/debug/sftpier.exe' }
     $appArguments = @('--verify-server', $FixturePort, $View)
     if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
     if ($View -eq 'shared') { $appArguments[2] = 'remote' }
 }
-$process = Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
+$binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
+$process = Start-Process -FilePath $binary -WorkingDirectory $root -ArgumentList $appArguments -PassThru -WindowStyle Hidden
 try {
     $main = Get-WindowHandle $process.Id 'SftPier.Main'
     # Apply the startup bounds synchronously before sizing the file pane.
@@ -135,7 +136,7 @@ try {
     [void][Capture]::SetForegroundWindow($main)
     $handle = $main
     if ($View -eq 'shared') {
-        $second = Start-Process -FilePath $binary -ArgumentList $appArguments -PassThru -WindowStyle Hidden
+        $second = Start-Process -FilePath $binary -WorkingDirectory $root -ArgumentList $appArguments -PassThru -WindowStyle Hidden
         $other = Get-WindowHandle $second.Id 'SftPier.Main'
         [void][Capture]::ShowWindow($other, 5)
         [void][Capture]::SetWindowPos($other, [IntPtr]::Zero, 96, 96, $Width, $Height, 0x40)

@@ -71,13 +71,14 @@ enum State {
 // request is split across SSH packets.
 #[derive(Default)]
 struct Replies {
+    replay: bool,
     bytes: Vec<u8>,
     history: History,
 }
 
 impl vt100::Callbacks for Replies {
     fn on_scroll(&mut self, row: vt100::capture::RowContents<'_>, alternate: bool) {
-        if !alternate {
+        if !self.replay && !alternate {
             self.history.push(row);
         }
     }
@@ -91,7 +92,7 @@ impl vt100::Callbacks for Replies {
         command: char,
     ) {
         use std::io::Write;
-        if first.is_some() || second.is_some() {
+        if self.replay || first.is_some() || second.is_some() {
             return;
         }
         match (command, params) {

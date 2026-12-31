@@ -2,4 +2,11 @@
 target-dir = "target"
 
 [target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]
+# Signing runs only at login. Build one portable Ed25519 and SHA-512
+# implementation, keeping SHA-256 hardware dispatch for file hashing.
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "--cfg", 'curve25519_dalek_backend="serial"',
+    "--cfg", 'sha2_backend_soft="compact"',
+    "--cfg", 'sha2_512_backend="soft"',
+]

@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 ## 第一次连接
 
-在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **490 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
+在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，压缩版约 **448 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
 
 1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
 2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名。选择 **密码** 或 **私钥文件** 登录。私钥文件留空时，轻栈先尝试 SSH 代理，再尝试输入框提示的默认路径。默认在 `%USERPROFILE%\.ssh` 目录下依次查找 `id_rsa`、`id_ed25519`、`id_ecdsa`，选取首个存在的文件。也可点 **浏览…** 指定 OpenSSH 格式的 RSA、Ed25519、ECDSA 私钥或 RSA PEM 私钥（PKCS#1、PKCS#8）。带口令的 OpenSSH 私钥需要先加载到 SSH 代理。
@@ -178,7 +178,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 
 运行 `pwsh -NoProfile -File scripts/package.ps1` 可同时生成原生版和压缩版 `target\dist\sftpier.exe`。首次打包会把固定版本的 UPX 下载到 `.work` 并校验 SHA-256。脚本会检查压缩完整性并输出成品大小。
 
-打包时使用 `panic=abort`，并在 `.work/package` 下为 ssh2 0.9.7 生成兼容副本，使非 UTF-8 文件名可以正常跳过。发布版静态链接 SSH 库，省去应用从未启用的 SSH 传输层压缩代码。远程 tar 打包传输独立运行。
+打包时使用 `panic=abort`，并在 `.work/package` 下为 ssh2 0.9.7 生成兼容副本，使非 UTF-8 文件名可以正常跳过。发布版静态链接 SSH 库，省去应用从未启用的 SSH 传输层压缩代码。远程 tar 打包传输独立运行。登录签名使用依赖库提供的精简版 Ed25519 和 SHA-512 实现，文件校验保留 SHA-256 硬件加速。
 
 轻栈使用 Win32、DWM 和 Common Controls v6。桌面验收在 Windows 11 上完成。替换图标时请将 [SVG 源图](./assets/sftpier.svg) 导出为多尺寸 `assets/sftpier.ico`，关闭正在运行的发布版后重新打包。
 
@@ -195,12 +195,13 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 .\.work\python\Scripts\python.exe -B scripts/sftp-fixture.py .work/fixture --jump
 ```
 
-再在项目根目录运行测试和截图脚本。用 `-View shared` 可验证两个窗口能同时打开同一连接。截图与控件坐标保存在 `.verify`。
+再在项目根目录运行测试和截图脚本。连接页和连通测试默认使用原生发布版。远程页面的自动登录、样例上传和编辑仅编入启用 `verify-ui` 的验收版，截图脚本默认从 `target\debug\sftpier.exe` 启动这些场景。用 `-View shared` 可验证两个窗口能同时打开同一连接。截图与控件坐标保存在 `.verify`。
 
 ```powershell
 $env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture/port
 $env:SFTPIER_FIXTURE_KEY = "$PWD\.work\fixture\fixture.pem"
 pwsh -NoProfile -File scripts/cargo.ps1 test --locked -- --include-ignored --skip packed_upload_resumes --skip stalled_archive --skip cancelling_sftp_cleanup
+pwsh -NoProfile -File scripts/cargo.ps1 build --locked --features verify-ui
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check
 pwsh -NoProfile -File scripts/capture.ps1 -Stage check -View remote -FixturePort $env:SFTPIER_FIXTURE_PORT
 ```

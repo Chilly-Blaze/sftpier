@@ -99,8 +99,6 @@ struct App {
     dragging_out: bool,
     hovered: Option<usize>,
     hover_started: std::time::Instant,
-    fixture_transfer: bool,
-    fixture_edit: bool,
     editing: bool,
     edit_status: String,
     edit_failed: bool,
@@ -213,8 +211,6 @@ impl App {
             transfer_detail: None,
             hovered: None,
             hover_started: std::time::Instant::now(),
-            fixture_transfer: std::env::args().nth(3).as_deref() == Some("transfers"),
-            fixture_edit: std::env::args().nth(3).as_deref() == Some("edit"),
             editing: false,
             edit_status: String::new(),
             edit_failed: false,
@@ -721,8 +717,29 @@ impl App {
                 self.render_metrics(None);
                 self.switch(hwnd, true);
                 self.render_directory();
+                #[cfg(feature = "verify-ui")]
                 if verify_port().is_some() {
                     match std::env::args().nth(3).as_deref() {
+                        Some("edit") => self.open_file(hwnd, "SftPier-verify-edit.txt"),
+                        Some("transfers") => {
+                            if let Some(entry) = self
+                                .directory
+                                .as_ref()
+                                .and_then(|dir| {
+                                    dir.entries.iter().find(|entry| entry.name == "archive.bin")
+                                })
+                                .cloned()
+                            {
+                                self.launch_transfer(
+                                    hwnd,
+                                    Transfer::Download {
+                                        entries: vec![entry],
+                                        source: "/".into(),
+                                        target: self.profiles.base.clone(),
+                                    },
+                                );
+                            }
+                        }
                         Some("unknown") => self.open_file(hwnd, "archive.bin"),
                         Some("upload") => {
                             let file = self.profiles.base.join("README.txt");
@@ -738,27 +755,6 @@ impl App {
                         }
                         _ => {}
                     }
-                }
-                if self.fixture_edit {
-                    self.open_file(hwnd, "SftPier-verify-edit.txt");
-                }
-                if self.fixture_transfer
-                    && let Some(entry) = self
-                        .directory
-                        .as_ref()
-                        .and_then(|dir| {
-                            dir.entries.iter().find(|entry| entry.name == "archive.bin")
-                        })
-                        .cloned()
-                {
-                    self.launch_transfer(
-                        hwnd,
-                        Transfer::Download {
-                            entries: vec![entry],
-                            source: "/".into(),
-                            target: self.profiles.base.clone(),
-                        },
-                    );
                 }
             }
             Event::Browsed(dir) => {
@@ -1628,18 +1624,26 @@ unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
     }
 }
 
+const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+
+fn size_unit(size: u64) -> usize {
+    (size.max(1).ilog2() as usize / 10).min(UNITS.len() - 1)
+}
+
+// Both views need just one decimal digit. Keep the same ties-to-even rounding
+// without pulling the general floating-point formatter into the executable.
+fn scaled(size: u64, unit: usize) -> String {
+    let divisor = 1u64 << (unit * 10);
+    let tenths = (size as f64 * 10.0 / divisor as f64).round_ties_even() as u64;
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 fn bytes(size: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = size as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
+    let unit = size_unit(size);
     if unit == 0 {
         format!("{size} B")
     } else {
-        format!("{value:.1} {}", UNITS[unit])
+        format!("{} {}", scaled(size, unit), UNITS[unit])
     }
 }
 
@@ -1648,19 +1652,14 @@ fn usage(name: &str, value: Option<Usage>) -> (String, String) {
         return (name.into(), "—".into());
     };
     let percent = (used as f64 * 100.0 / total as f64).round() as u64;
-    let (divisor, unit) = if total >= 1 << 40 {
-        ((1u64 << 40) as f64, "TiB")
-    } else if total >= 1 << 30 {
-        ((1u64 << 30) as f64, "GiB")
-    } else {
-        ((1u64 << 20) as f64, "MiB")
-    };
+    let unit = size_unit(total).max(2);
     (
         format!("{name} {percent}%"),
         format!(
-            "{:.1} / {:.1} {unit}",
-            used as f64 / divisor,
-            total as f64 / divisor
+            "{} / {} {}",
+            scaled(used, unit),
+            scaled(total, unit),
+            UNITS[unit]
         ),
     )
 }
@@ -1768,6 +1767,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
         SetTimer(hwnd, TIMER, 15, None);
         SetTimer(hwnd, POLL, 45, None);
+        #[cfg(feature = "verify-ui")]
         if let Some(port) = verify_port() {
             let mut profile = Profile::new(
                 "本地验收服务器".into(),
@@ -2070,7 +2070,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     if remote {
                         "远程文件"
                     } else {
-                        "连接与已保存连接"
+                        "连接管理"
                     },
                     app.title,
                     INK,
@@ -2153,12 +2153,35 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+#[cfg(feature = "verify-ui")]
 fn verify_port() -> Option<u16> {
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("--verify-server") {
-        return None;
-    }
-    args.next()?.parse().ok()
+    let mut args = std::env::args_os().skip(1);
+    (args.next()? == "--verify-server").then_some(())?;
+    args.next()?.to_str()?.parse().ok()
+}
+
+fn startup_profiles() -> io::Result<Profiles> {
+    let port = match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(|s| s.to_str())
+    {
+        Some("--verify-ui") => 0,
+        Some("--verify-server") => {
+            #[cfg(feature = "verify-ui")]
+            {
+                verify_port().ok_or(io::ErrorKind::InvalidInput)?
+            }
+            #[cfg(not(feature = "verify-ui"))]
+            return Err(io::Error::other("请使用 verify-ui 功能构建回环验收版本。"));
+        }
+        _ => return Profiles::open(),
+    };
+    Profiles::open_at(
+        std::env::current_dir()?
+            .join(".work")
+            .join(format!("verify-ui-{port}-{}", std::process::id())),
+    )
 }
 
 pub fn run() -> io::Result<()> {
@@ -2172,17 +2195,7 @@ pub fn run() -> io::Result<()> {
         register("SftPier.Main", Some(window))?;
         terminal::register_window()?;
         dialog::register_form()?;
-        let verify = verify_port()
-            .or_else(|| (std::env::args().nth(1).as_deref() == Some("--verify-ui")).then_some(0));
-        let mut profiles = Some(if let Some(port) = verify {
-            Profiles::open_at(
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join(".work")
-                    .join(format!("verify-ui-{port}-{}", std::process::id())),
-            )?
-        } else {
-            Profiles::open()?
-        });
+        let mut profiles = Some(startup_profiles()?);
         let hwnd = CreateWindowExW(
             0,
             wide("SftPier.Main").as_ptr(),
@@ -2246,5 +2259,30 @@ pub fn run() -> io::Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_sizes_and_monitor_share_binary_units() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(1023), "1023 B");
+        assert_eq!(bytes(1024), "1.0 KiB");
+        assert_eq!(bytes(1280), "1.2 KiB");
+        assert_eq!(bytes(1792), "1.8 KiB");
+        assert_eq!(bytes(1 << 20), "1.0 MiB");
+        assert_eq!(bytes(u64::MAX), "16777216.0 TiB");
+        let sample = Usage {
+            used: 1 << 29,
+            total: 1 << 31,
+        };
+        assert_eq!(
+            usage("RAM", Some(sample)),
+            ("RAM 25%".into(), "0.5 / 2.0 GiB".into())
+        );
+        assert_eq!(usage("RAM", None).1, "—");
     }
 }

@@ -18,29 +18,30 @@ pub(super) const HOT_ROWS: usize = 64;
 const GROUP: usize = 64;
 const RESET_ATTRS: &str = "\x1b[0m";
 
+// Use the live parser type for local replays too, with history and device
+// replies disabled. This keeps just one copy of the VT state machine.
+fn replay(rows: NonZeroU16, cols: NonZeroU16) -> Parser<Replies> {
+    Parser::new_with_callbacks(
+        rows,
+        cols,
+        0,
+        Replies {
+            replay: true,
+            ..Default::default()
+        },
+    )
+}
+
+#[derive(Default)]
 pub(super) struct History {
     rows: VecDeque<Arc<str>>,
     scratch: String,
-    blank: Screen,
+    blank: Option<Screen>,
     // Absolute position of the next archived row, including evicted rows.
     tail: usize,
     // vt100 can only clear its entire scrollback. Ignore a trimmed prefix
     // until these rows are evicted or the grid is reflowed.
     discard: usize,
-}
-
-impl Default for History {
-    fn default() -> Self {
-        Self {
-            rows: VecDeque::new(),
-            scratch: String::new(),
-            blank: Parser::new(NonZeroU16::MIN, NonZeroU16::MIN, 0)
-                .screen()
-                .clone(),
-            tail: 0,
-            discard: 0,
-        }
-    }
 }
 
 impl History {
@@ -56,6 +57,7 @@ impl History {
         // vt100 defers a hard newline until the next captured row. An empty
         // one-cell screen flushes just that separator without adding text.
         self.blank
+            .get_or_insert_with(|| replay(NonZeroU16::MIN, NonZeroU16::MIN).screen().clone())
             .write_contents_formatted_basic(
                 &mut self.scratch,
                 BasicFormattedCaptureRange::Full(&mut state),
@@ -115,7 +117,7 @@ impl History {
             let len = row.len() + RESET_ATTRS.len();
             if cut < len {
                 if cut != 0 {
-                    let mut attrs = Parser::new(NonZeroU16::MIN, cols, 0);
+                    let mut attrs = replay(NonZeroU16::MIN, cols);
                     attrs.process(&row.as_bytes()[..cut]);
                     *row = Arc::from(attrs.screen().attributes_formatted() + &row[cut..]);
                 }
@@ -155,7 +157,7 @@ impl History {
         }
         // DEC mode 47 switches grids without clearing either one. Keep these
         // local sequences out of the live decoder's partial SSH input.
-        let mut local = Parser::new(NonZeroU16::MIN, NonZeroU16::MIN, 0);
+        let mut local = replay(NonZeroU16::MIN, NonZeroU16::MIN);
         std::mem::swap(screen, local.screen_mut());
         local.process(b"\x1b[?47l");
         if self.pull_retained(local.screen_mut(), rows) {
@@ -235,7 +237,7 @@ impl Snapshot {
 pub(super) struct Viewport {
     offset: usize,
     skip: usize,
-    page: Option<Parser>,
+    page: Option<Parser<Replies>>,
     clear: Option<ClearRequest>,
 }
 
@@ -471,7 +473,7 @@ impl Viewport {
         screen.set_scrollback(screen.scrollback_len());
         let history = &callbacks.history;
         let (rows, cols) = screen.size();
-        let mut page = Parser::new(rows, cols, 0);
+        let mut page = replay(rows, cols);
         let mut start = history.rows.len() - self.offset;
         // The temporary parser discards the first 'skip' rows as the page
         // fills, preserving colour changes inside a soft-wrapped line.
@@ -502,4 +504,13 @@ impl Viewport {
         }
         self.page = Some(page);
     }
+}
+
+#[test]
+fn replay_does_not_record_history_or_reply_to_device_queries() {
+    let mut parser = replay(NonZeroU16::MIN, NonZeroU16::MIN);
+    parser.process(b"a\r\nb\x1b[6n");
+    assert_eq!(parser.screen().contents(), "b");
+    assert_eq!(parser.callbacks().history.tail, 0);
+    assert!(parser.callbacks().bytes.is_empty());
 }
