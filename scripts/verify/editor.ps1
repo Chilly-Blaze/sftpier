@@ -22,11 +22,7 @@ try {
     if ($fixture.Count -ne 1) { throw 'Expected one project-local fixture' }
     $remote = Get-Item -LiteralPath (Join-Path $fixture[0].DirectoryName 'remote/SftPier-verify-edit.txt')
     $originalTime = $remote.LastWriteTimeUtc
-    for ($attempt=0; $attempt -lt 80; $attempt++) {
-        if ([Capture]::Tree($main).Contains('正在监视保存')) { break }
-        Start-Sleep -Milliseconds 100
-    }
-    if (![Capture]::Tree($main).Contains('正在监视保存')) { throw 'Edit session not started' }
+    Wait-WindowText $main '正在监视保存'
     $file = @(Get-ChildItem -LiteralPath $work -File -Recurse -Filter 'SftPier-verify-edit *.txt')
     if ($file.Count -ne 1) { throw 'Isolated editor file was not found' }
     if ($IsolatedEditor) {
@@ -58,9 +54,7 @@ try {
         $copy = Join-Path $remote.DirectoryName 'SftPier-verify-edit_copy.txt'
         if (Test-Path -LiteralPath $copy) { throw 'Test copy already exists' }
         [void][Capture]::PostMessage($handle, 0x111, [UIntPtr]1, [IntPtr]::Zero)
-        for ($attempt=0; $attempt -lt 60 -and ![Capture]::Tree($main).Contains('已回传'); $attempt++) {
-            Start-Sleep -Milliseconds 100
-        }
+        Wait-WindowText $main '已回传'
         if ([IO.File]::ReadAllText($copy) -ne 'conflict acceptance test') { throw 'Save as failed' }
         Remove-Item -LiteralPath $copy
     }
@@ -68,10 +62,7 @@ try {
         $before = [IO.File]::ReadAllBytes($remote.FullName)
         $payload = "acceptance test $([Guid]::NewGuid().ToString('N'))"
         [IO.File]::WriteAllText($file[0].FullName, $payload)
-        for ($attempt=0; $attempt -lt 60 -and ![Capture]::Tree($main).Contains('已回传'); $attempt++) {
-            Start-Sleep -Milliseconds 100
-        }
-        if (![Capture]::Tree($main).Contains('已回传')) { throw 'Edited content was not uploaded' }
+        Wait-WindowText $main '已回传'
         if ($lease) {
             $lease.Dispose()
             $lease = $null

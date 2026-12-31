@@ -7,7 +7,15 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $handle = $Main
-Start-Sleep -Milliseconds 780
+if ($View -eq 'transfers') {
+    Wait-WindowText $main '传输完成'
+    Start-Sleep -Milliseconds 300
+} else {
+    Start-Sleep -Milliseconds 780
+}
+if ($View -in 'remote','shared','remote-new','filter' -or $View.StartsWith('terminal-')) {
+    Wait-WindowText $main '已连接 ·'
+}
 if ($View.StartsWith('terminal-')) {
     & "$PSScriptRoot/terminal.ps1" -Main $main -View $View
 }
@@ -19,9 +27,8 @@ if ($View -eq 'filter') {
     foreach ($ch in 'TXT'.ToCharArray()) {
         [void][Capture]::PostMessage($filter, 0x102, [UIntPtr][int]$ch, [IntPtr]::Zero)
     }
-    Start-Sleep -Milliseconds 600
-    if (![Capture]::Tree($main).Contains("匹配 2 / $initial") -or
-        [Capture]::SendMessage($list, 0x1004, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 2) {
+    Wait-WindowText $main "匹配 2 / $initial"
+    if ([Capture]::SendMessage($list, 0x1004, [UIntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 2) {
         throw 'Unexpected filter result'
     }
 }
@@ -31,13 +38,7 @@ if ($View.StartsWith('monitor-')) {
         'monitor-windows' { '42%' }
         'monitor-unavailable' { '监控数据不可用' }
     }
-    for ($attempt=0; $attempt -lt 100 -and ![Capture]::Tree($main).Contains($expected); $attempt++) {
-        Start-Sleep -Milliseconds 100
-    }
-    $snapshot = [Capture]::Tree($main)
-    if (!$snapshot.Contains($expected) -or !$snapshot.Contains('已连接')) {
-        throw "Missing expected monitor or SFTP status: $snapshot"
-    }
+    Wait-WindowText $main @($expected, '已连接 ·')
 }
 if ($View -eq 'upload') {
     $handle = Get-WindowHandle $ProcessId 'SftPier.Form'
@@ -56,23 +57,21 @@ if ($View -eq 'remote-new') {
     Start-Sleep -Milliseconds 550
 }
 
-$settle = $View.StartsWith('monitor-') -or $View -eq 'transfers' -or $handle -ne $main
+$settle = $View.StartsWith('monitor-') -or $View -in 'transfers','filter' -or $handle -ne $main
 Save-ScenarioImage $handle $ImageBase -NoRedraw:($View -eq 'resized') -Settle:$settle
 
 if ($View -in 'upload','unknown') {
     $cancel = if ($View -eq 'unknown') { 7 } else { 2 }
     [void][Capture]::PostMessage($handle, 0x111, [UIntPtr]$cancel, [IntPtr]::Zero)
     $handle = $main
-    Start-Sleep -Milliseconds 450
-    if ($View -eq 'upload' -and ![Capture]::Tree($main).Contains('已取消')) {
-        throw [Capture]::Tree($main)
-    }
+    if ($View -eq 'upload') { Wait-WindowText $main '已取消' }
+    else { Wait-WindowText $main '已连接 ·' }
 }
 if ($View -eq 'transfers') {
     $progress = [Capture]::GetDlgItem($main, 134)
     if (![Capture]::IsWindowVisible($progress)) { throw 'Missing transfer progress' }
-    Start-Sleep -Milliseconds 1600
-    if ([Capture]::IsWindowVisible($progress) -or ![Capture]::Tree($main).Contains('已连接')) {
+    Wait-WindowText $main '已连接 ·'
+    if ([Capture]::IsWindowVisible($progress)) {
         throw 'Transfer progress did not clear'
     }
 }

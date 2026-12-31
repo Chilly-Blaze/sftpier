@@ -64,12 +64,7 @@ try {
         $other = Get-WindowHandle $second.Id 'SftPier.Main'
         [void][Capture]::ShowWindow($other, 5)
         [void][Capture]::SetWindowPos($other, [IntPtr]::Zero, 96, 96, $Width, $Height, 0x40)
-        foreach ($window in $main, $other) {
-            for ($i=0; $i -lt 100 -and ![Capture]::Tree($window).Contains('已连接'); $i++) {
-                Start-Sleep -Milliseconds 100
-            }
-            if (![Capture]::Tree($window).Contains('已连接')) { throw [Capture]::Tree($window) }
-        }
+        Wait-WindowText $other '已连接 ·'
     }
     if ($View -eq 'resized') {
         for ($targetWidth = 880; $targetWidth -ge 660; $targetWidth -= 11) {

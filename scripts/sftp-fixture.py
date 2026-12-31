@@ -184,6 +184,8 @@ class Login(paramiko.ServerInterface):
                 else paramiko.AUTH_FAILED)
 
     def check_auth_password(self, username, password):
+        if self.options.login_delay:
+            time.sleep(self.options.login_delay)
         return (paramiko.AUTH_SUCCESSFUL
                 if (username, password) == ("fixture", "loopback-fixture")
                 else paramiko.AUTH_FAILED)
@@ -326,6 +328,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("base", type=Path)
     parser.add_argument("--managed", action="store_true", help="exit on the runner's stop file")
+    parser.add_argument("--login-delay", type=float, default=0, help="delay password authentication")
     parser.add_argument("--jump", action="store_true", help="forward synthetic hosts to this fixture only")
     parser.add_argument("--monitor", action="store_true", help="serve synthetic monitoring samples")
     parser.add_argument("--terminal", action="store_true", help="serve a synthetic interactive PTY")

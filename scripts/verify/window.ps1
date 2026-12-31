@@ -13,6 +13,29 @@ function Get-WindowHandle([uint32]$ProcessId,[string]$Class,[IntPtr]$Except = [I
     throw "Window $Class did not appear"
 }
 
+# Network actions can outlast the initial animation. Wait for the specific
+# state that accepts the next command, reporting all visible controls on timeout.
+function Wait-WindowText {
+    param(
+        [Parameter(Mandatory)][IntPtr]$Handle,
+        [Parameter(Mandatory)][string[]]$Expected,
+        [string]$Failure,
+        [int]$TimeoutSeconds = 10
+    )
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $tree = [Capture]::Tree($Handle)
+        if ($Failure -and $tree.Contains($Failure)) { throw $tree }
+        $ready = $true
+        foreach ($text in $Expected) {
+            if (!$tree.Contains($text)) { $ready = $false; break }
+        }
+        if ($ready) { return }
+        Start-Sleep -Milliseconds 80
+    } while ($timer.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+    throw "Timed out waiting for $($Expected -join ', ') in window $Handle. Last controls: $tree"
+}
+
 function Save-WindowImage([IntPtr]$handle, [string]$Name) {
     [void][Capture]::DwmFlush()
     $frame = [Capture+Rect]::new()

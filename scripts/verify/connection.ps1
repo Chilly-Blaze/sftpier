@@ -72,10 +72,7 @@ if ($View.StartsWith('probe-')) {
     }
     [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 7), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
     $expected = if ($View -ne 'probe-fail') { '测试成功' } else { '测试失败' }
-    for ($i=0; $i -lt 150 -and ![Capture]::Tree($handle).Contains($expected); $i++) {
-        Start-Sleep -Milliseconds 100
-    }
-    if (![Capture]::Tree($handle).Contains($expected)) { throw [Capture]::Tree($handle) }
+    Wait-WindowText $handle $expected -TimeoutSeconds 15
 }
 if ($View -eq 'new-key') {
     [void][Capture]::SendMessage([Capture]::GetDlgItem($handle, 5), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
@@ -139,11 +136,9 @@ if ($View -eq 'probe-jump') {
     [void][Capture]::PostMessage($list, 0x100, [UIntPtr]36, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 250
     [void][Capture]::PostMessage($main, 0x111, [UIntPtr]106, [IntPtr]::Zero)
-    for ($i=0; $i -lt 100 -and ![Capture]::Tree($main).Contains('已连接'); $i++) { Start-Sleep -Milliseconds 100 }
-    if (![Capture]::Tree($main).Contains('已连接')) { throw [Capture]::Tree($main) }
+    Wait-WindowText $main '已连接 ·'
     [void][Capture]::SendMessage([Capture]::GetDlgItem($main, 135), 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
-    for ($i=0; $i -lt 100 -and ![Capture]::Tree($main).Contains('终端 · 已连接'); $i++) { Start-Sleep -Milliseconds 100 }
-    if (![Capture]::Tree($main).Contains('终端 · 已连接')) { throw [Capture]::Tree($main) }
+    Wait-WindowText $main '终端 · 已连接' -Failure '终端 · 连接失败'
     Write-Verbose ([Capture]::Tree($main))
 }
 'Saved verified'

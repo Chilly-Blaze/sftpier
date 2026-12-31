@@ -16,9 +16,6 @@ function Invoke-TerminalButton([int]$Id) {
 }
 
 $open = [Capture]::GetDlgItem($main, 135)
-for ($attempt=0; $attempt -lt 80 -and ![Capture]::IsWindowVisible($open); $attempt++) {
-    Start-Sleep -Milliseconds 100
-}
 if (![Capture]::IsWindowVisible($open)) { throw 'Missing terminal button' }
 [void][Capture]::SendMessage($open, 0xf5, [UIntPtr]::Zero, [IntPtr]::Zero)
 $terminal = [Capture]::GetDlgItem($main, 136)
@@ -26,13 +23,7 @@ if (!$terminal -or ![Capture]::IsWindowVisible($terminal)) { throw 'Missing term
 if ($View -eq 'terminal-bottom') {
     Invoke-TerminalButton 138
 }
-for ($attempt=0; $attempt -lt 100; $attempt++) {
-    $tree = [Capture]::Tree($main)
-    if ($tree.Contains('终端 · 已连接')) { break }
-    if ($tree.Contains('终端 · 连接失败')) { throw 'Terminal request failed. Start the fixture with --terminal.' }
-    Start-Sleep -Milliseconds 100
-}
-if (!$tree.Contains('终端 · 已连接')) { throw 'Timed out waiting for SSH shell' }
+Wait-WindowText $main '终端 · 已连接' -Failure '终端 · 连接失败'
 
 Send-TerminalText "pwd`rls`rcolors`rstty size`r"
 Start-Sleep -Milliseconds 650

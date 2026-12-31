@@ -35,5 +35,8 @@ function Invoke-Scenes([string[]]$Scenes, [string]$Options) {
     }
 }
 
-Invoke-Scenes ($Views | Where-Object { $_ -ne 'monitor-unavailable' }) '--terminal --monitor --jump'
-Invoke-Scenes ($Views | Where-Object { $_ -eq 'monitor-unavailable' }) ''
+# Force the directory to become ready after the initial animation. The
+# create-file command must wait for SFTP even if monitoring is unavailable.
+$slow = 'remote-new', 'monitor-unavailable'
+Invoke-Scenes ($Views | Where-Object { $_ -in $slow }) '--login-delay 1.2'
+Invoke-Scenes ($Views | Where-Object { $_ -notin $slow }) '--terminal --monitor --jump'
