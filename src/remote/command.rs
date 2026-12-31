@@ -21,6 +21,16 @@ pub(crate) fn quoted(platform: Platform, path: &str) -> Result<String> {
     }
 }
 
+pub(crate) fn powershell(script: &str) -> String {
+    let encoded = STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}")
+}
+
 pub(crate) fn windows_remove_command(path: &str, marker: Option<&str>) -> Option<String> {
     // SFTP spells drive paths as /D:/folder. Never resolve a relative path
     // against the shell's working directory or remove a drive root.
@@ -52,14 +62,7 @@ try {{
     exit 1
 }}"#
     );
-    let encoded = STANDARD.encode(
-        script
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>(),
-    );
-    let command =
-        format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}");
+    let command = powershell(&script);
     (command.len() <= 8000).then_some(command)
 }
 

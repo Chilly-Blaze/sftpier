@@ -1,6 +1,10 @@
 //! Format file sizes and host samples in consistent binary units.
 use super::App;
-use crate::{config::Platform, monitor::Usage, win::*};
+use crate::{
+    config::Platform,
+    monitor::{Status, Usage},
+    win::*,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -8,18 +12,17 @@ use windows_sys::Win32::{
 };
 
 impl App {
-    pub(super) unsafe fn render_metrics(&self, update: Option<Option<crate::monitor::Sample>>) {
+    pub(super) unsafe fn render_metrics(&self, update: Status) {
         let Some(dir) = &self.directory else { return };
         let (platform, disk) = match dir.platform {
             Platform::Linux => ("Linux", "根分区"),
             Platform::Windows => ("Windows", "系统盘"),
         };
-        let state = match &update {
-            None => "正在采集…",
-            Some(None) => "监控数据不可用 · 将自动重试",
-            Some(Some(_)) => "每 5 秒采样",
+        let (state, sample) = match update {
+            Status::Collecting => ("正在采集…", Default::default()),
+            Status::Unavailable => ("监控数据不可用 · 将自动重试", Default::default()),
+            Status::Ready(sample) => ("每 5 秒采样", sample),
         };
-        let sample = update.flatten().unwrap_or_default();
         let cpu = sample
             .cpu
             .map_or_else(|| "—".into(), |cpu| format!("{cpu}%"));
@@ -69,10 +72,11 @@ pub(super) fn bytes(size: u64) -> String {
 }
 
 fn usage(name: &str, value: Option<Usage>) -> (String, String) {
-    let Some(Usage { used, total }) = value else {
+    let Some(usage) = value else {
         return (name.into(), "—".into());
     };
-    let percent = (used as f64 * 100.0 / total as f64).round() as u64;
+    let percent = usage.percent();
+    let Usage { used, total } = usage;
     let unit = size_unit(total).max(2);
     (
         format!("{name} {percent}%"),

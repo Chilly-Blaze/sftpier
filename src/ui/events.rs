@@ -37,7 +37,7 @@ impl App {
             .as_ref()
             .and_then(|m| m.updates.try_iter().last())
         {
-            self.render_metrics(Some(update));
+            self.render_metrics(update);
         }
         let Some(worker) = &self.session else { return };
         match worker.events.try_recv() {
@@ -87,7 +87,7 @@ impl App {
             Completion::Ready(dir, monitor) => {
                 self.directory = Some(dir);
                 self.monitor = Some(monitor);
-                self.render_metrics(None);
+                self.render_metrics(crate::monitor::Status::Collecting);
                 self.switch(hwnd);
                 self.render_directory();
                 #[cfg(feature = "verify-ui")]
