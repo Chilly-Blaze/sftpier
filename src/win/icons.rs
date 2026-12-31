@@ -9,6 +9,7 @@ use windows_sys::Win32::{
 #[derive(Clone, Copy)]
 pub enum Icon {
     Folder,
+    OpenFolder,
     File,
     Link,
     Server,
@@ -17,6 +18,7 @@ pub enum Icon {
 pub unsafe fn load_icons(list: HWND) {
     let icons = [
         (Icon::Folder, SIID_FOLDER),
+        (Icon::OpenFolder, SIID_FOLDEROPEN),
         (Icon::File, SIID_DOCNOASSOC),
         (Icon::Link, SIID_LINK),
         (Icon::Server, SIID_SERVER),

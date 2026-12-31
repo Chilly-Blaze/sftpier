@@ -1,6 +1,6 @@
 //! Win32 ownership and message dispatch. Nested dialog loops may repaint
 //! controls but cannot dispatch a second command or destroy a borrowed App.
-use super::{App, Startup, drag, ids::*, paint};
+use super::{App, Startup, drag, ids::*, paint, profiles};
 use crate::{dialog, terminal, win::*};
 use std::{cell::RefCell, io, ptr::null_mut};
 use windows_sys::Win32::{
@@ -44,6 +44,9 @@ unsafe fn dispatch(
         // still own a reference to App, so the outer loop must handle closing.
         return (msg == WM_CLOSE).then_some(0);
     };
+    if app.reorder.is_some() && app.reorder_event(hwnd, msg, wp, lp) {
+        return Some(0);
+    }
     match msg {
         WM_SETCURSOR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_CANCELMODE
         | WM_CAPTURECHANGED
@@ -93,7 +96,7 @@ unsafe fn dispatch(
             };
             if wp as HWND == app.controls.list || PtInRect(&app.controls.list_bounds(), point) != 0
             {
-                app.context_menu(hwnd, lp);
+                app.context_menu(hwnd, point);
             } else {
                 return None;
             }
@@ -281,7 +284,10 @@ pub fn run() -> io::Result<()> {
                 0 => return Ok(()),
                 _ => {}
             }
-            if terminal::dispatch(hwnd, &msg) || shortcut(hwnd, &msg) {
+            if profiles::profile_input(hwnd, &msg)
+                || terminal::dispatch(hwnd, &msg)
+                || shortcut(hwnd, &msg)
+            {
                 continue;
             }
             if IsDialogMessageW(hwnd, &msg) == 0 {

@@ -27,6 +27,8 @@ impl Platform {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) group: Option<String>,
     #[serde(flatten)]
     pub target: Endpoint,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,6 +123,10 @@ impl Endpoint {
 }
 
 impl Profile {
+    pub fn group(&self) -> Option<&str> {
+        self.group.as_deref()
+    }
+
     pub fn new(
         name: String,
         target: Endpoint,
@@ -140,6 +146,7 @@ impl Profile {
         };
         Ok(Self {
             name,
+            group: None,
             target,
             jumps: Vec::new(),
             path,

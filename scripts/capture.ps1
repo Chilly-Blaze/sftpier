@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[^\\/:*?"<>|]+$')][string]$Stage,
     [string]$Binary = 'target/debug/sftpier.exe',
     [ValidateSet(
-        'connections','resized','new','new-windows','new-key','password','advanced',
+        'connections','resized','groups','new','new-windows','new-key','password','advanced',
         'probe-ok','probe-key','probe-fail','probe-jump','jump-edit',
         'remote','shared','upload','unknown','remote-new','filter','sort','paths','folder','transfers','edit','conflict',
         'monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom',
@@ -82,7 +82,8 @@ try {
     }
     if ($appArguments[0] -eq '--verify-ui' -and $View -notin 'connections','resized') {
         $base = Join-Path $run ".work/verify-ui-0-$($process.Id)"
-        & "$PSScriptRoot/verify/connection.ps1" @scenario -Base $base
+        $script = if ($View -eq 'groups') { 'groups' } else { 'connection' }
+        & "$PSScriptRoot/verify/$script.ps1" @scenario -Base $base
     } elseif ($View -in 'edit','conflict') {
         Start-Sleep -Milliseconds 780
         $base = Join-Path $run ".work/verify-ui-$FixturePort-$($process.Id)"

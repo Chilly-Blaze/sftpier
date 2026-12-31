@@ -1,3 +1,4 @@
+mod groups;
 use super::{
     Endpoint, HostPolicy, Login, Platform, Profile, Profiles, known_hosts,
     migration::{DATA_DIR, user_data_dir},

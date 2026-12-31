@@ -1,9 +1,11 @@
 //! Versioned snapshots. A stale selection can never target another window's row.
+mod groups;
 use super::{
     Extensions, Profile, data_lock,
     migration::{self, DATA_DIR, user_data_dir},
 };
 use crate::storage::{atomic_json, read_json};
+pub(crate) use groups::Destination;
 use serde::{Deserialize, Serialize};
 #[cfg(any(test, feature = "verify-ui"))]
 use std::fs;
@@ -20,6 +22,8 @@ pub(super) struct Store {
     #[serde(default)]
     schema_version: u32,
     profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<String>,
     #[serde(flatten)]
     extra: Extensions,
 }
@@ -42,11 +46,12 @@ impl Store {
                 ));
             }
         }
+        store.validate_groups()?;
         Ok(Some(store))
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.profiles.is_empty() && self.extra.is_empty()
+        self.profiles.is_empty() && self.groups.is_empty() && self.extra.is_empty()
     }
 
     pub(super) fn write(&self, base: &Path) -> io::Result<()> {
@@ -59,6 +64,7 @@ impl Default for Store {
         Self {
             schema_version: VERSION,
             profiles: Vec::new(),
+            groups: Vec::new(),
             extra: Extensions::new(),
         }
     }
@@ -67,6 +73,16 @@ impl Default for Store {
 pub struct Profiles {
     pub base: PathBuf,
     store: Store,
+}
+
+#[derive(PartialEq)]
+enum Revision {
+    Latest,
+    Displayed,
+}
+
+fn stale_selection() -> io::Error {
+    io::Error::other("连接列表已更新，请重新选择后操作。")
 }
 
 impl Profiles {
@@ -102,36 +118,47 @@ impl Profiles {
         &self.store.profiles
     }
 
-    pub fn save(&mut self, index: Option<usize>, profile: Profile) -> io::Result<()> {
-        self.update(index, |rows| match index {
-            Some(i) => rows[i] = profile,
-            None => rows.push(profile),
+    pub fn save(&mut self, index: Option<usize>, mut profile: Profile) -> io::Result<()> {
+        let Some(index) = index else {
+            return self.add_to(None, profile);
+        };
+        self.update(Revision::Displayed, |store| {
+            let current = store.profiles.get_mut(index).ok_or_else(stale_selection)?;
+            // The connection form edits endpoint settings, never membership.
+            profile.group = current.group.take();
+            *current = profile;
+            Ok(())
         })
     }
 
     pub fn remove(&mut self, index: usize) -> io::Result<()> {
-        self.update(Some(index), |rows| {
-            rows.remove(index);
+        self.update(Revision::Displayed, |store| {
+            if index >= store.profiles.len() {
+                return Err(stale_selection());
+            }
+            store.profiles.remove(index);
+            Ok(())
         })
     }
 
-    fn update(
+    fn update<T>(
         &mut self,
-        selection: Option<usize>,
-        edit: impl FnOnce(&mut Vec<Profile>),
-    ) -> io::Result<()> {
+        revision: Revision,
+        edit: impl FnOnce(&mut Store) -> io::Result<T>,
+    ) -> io::Result<T> {
         let _lock = data_lock(&self.base)?;
         let mut store = Store::read(&self.base)?.unwrap_or_default();
-        // Appends can safely rebase. Edits and removals refer to this exact snapshot.
-        if selection.is_some_and(|i| self.store != store || i >= store.profiles.len()) {
+        // Only independent appends can safely rebase. All row and group
+        // indices must still designate the exact snapshot the user saw.
+        if revision == Revision::Displayed && self.store != store {
             self.store = store;
-            return Err(io::Error::other(
-                "其他窗口已更新连接列表，请重新选择后操作。",
-            ));
+            return Err(stale_selection());
         }
-        edit(&mut store.profiles);
-        store.write(&self.base)?;
+        let result = edit(&mut store)?;
+        if store != self.store || revision == Revision::Latest {
+            store.write(&self.base)?;
+        }
         self.store = store;
-        Ok(())
+        Ok(result)
     }
 }

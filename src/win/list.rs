@@ -27,31 +27,55 @@ pub unsafe fn list(parent: HWND, id: u16) -> HWND {
     list
 }
 
+unsafe fn next_selected(list: HWND, after: usize) -> Option<usize> {
+    let row = SendMessageW(list, LVM_GETNEXTITEM, after, LVNI_SELECTED as isize);
+    usize::try_from(row).ok()
+}
+
+pub unsafe fn only_selected(list: HWND) -> Option<usize> {
+    if SendMessageW(list, LVM_GETSELECTEDCOUNT, 0, 0) != 1 {
+        return None;
+    }
+    next_selected(list, usize::MAX)
+}
+
 pub unsafe fn selected(list: HWND) -> Vec<usize> {
     let mut selection = Vec::new();
-    let mut index = -1isize;
-    loop {
-        index = SendMessageW(
-            list,
-            LVM_GETNEXTITEM,
-            index as usize,
-            LVNI_SELECTED as isize,
-        );
-        if index < 0 {
-            return selection;
-        }
-        selection.push(index as usize);
+    let mut after = usize::MAX;
+    while let Some(row) = next_selected(list, after) {
+        selection.push(row);
+        after = row;
     }
+    selection
+}
+
+pub unsafe fn clear_selection(list: HWND) {
+    set_state(list, usize::MAX, LVIS_SELECTED | LVIS_FOCUSED, 0);
 }
 
 pub unsafe fn select(list: HWND, index: usize) {
+    let flags = LVIS_SELECTED | LVIS_FOCUSED;
+    set_state(list, index, flags, flags);
+    SendMessageW(list, LVM_SETSELECTIONMARK, 0, index as isize);
+    SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
+}
+
+pub unsafe fn mark_selected(list: HWND, index: usize, selected: bool) {
+    set_state(
+        list,
+        index,
+        LVIS_SELECTED,
+        if selected { LVIS_SELECTED } else { 0 },
+    );
+}
+
+unsafe fn set_state(list: HWND, index: usize, mask: u32, state: u32) {
     let item = LVITEMW {
-        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-        state: LVIS_SELECTED | LVIS_FOCUSED,
+        stateMask: mask,
+        state,
         ..Default::default()
     };
     SendMessageW(list, LVM_SETITEMSTATE, index, &item as *const _ as isize);
-    SendMessageW(list, LVM_ENSUREVISIBLE, index, 0);
 }
 
 pub unsafe fn column(list: HWND, index: usize, label: &str, width: i32) {
@@ -84,16 +108,17 @@ pub unsafe fn sort_indicator(list: HWND, active: Option<(usize, bool)>) {
     }
 }
 
-pub unsafe fn row(list: HWND, index: usize, icon: Icon, cells: &[&str]) {
+pub unsafe fn row(list: HWND, index: usize, icon: Icon, indent: bool, cells: &[&str]) {
     for (column, text) in cells.iter().enumerate() {
         let mut value = wide(text);
         let item = LVITEMW {
             mask: if column == 0 {
-                LVIF_TEXT | LVIF_IMAGE
+                LVIF_TEXT | LVIF_IMAGE | LVIF_INDENT
             } else {
                 LVIF_TEXT
             },
             iImage: icon as i32,
+            iIndent: i32::from(indent),
             iItem: index as i32,
             iSubItem: column as i32,
             pszText: value.as_mut_ptr(),

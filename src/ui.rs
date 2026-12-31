@@ -81,6 +81,8 @@ struct App {
     sort: sort::Sort,
     profiles: Profiles,
     terminal: terminal::Dock,
+    groups: profiles::Groups,
+    reorder: Option<profiles::Reorder>,
     session: Option<Worker>,
     directory: Option<Directory>,
     monitor: Option<Monitor>,
@@ -101,6 +103,8 @@ impl App {
             rows: Rows::default(),
             sort: sort::Sort::default(),
             profiles: startup.profiles,
+            groups: profiles::Groups::default(),
+            reorder: None,
             #[cfg(feature = "verify-ui")]
             scenario: startup.scenario,
             terminal,

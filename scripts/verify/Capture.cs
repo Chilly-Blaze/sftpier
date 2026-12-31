@@ -6,6 +6,14 @@ public static class Capture {
     public delegate bool EnumProc(IntPtr hwnd, IntPtr state);
     [StructLayout(LayoutKind.Sequential)]
     public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Point { public int X, Y; }
+    [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref Point point);
+    public static IntPtr ClientPoint(IntPtr window, int x, int y) {
+        var point = new Point { X = x, Y = y };
+        if (!ScreenToClient(window, ref point)) throw new InvalidOperationException("ScreenToClient");
+        return new IntPtr((point.X & 0xffff) | (point.Y << 16));
+    }
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr state);
     [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hwnd, EnumProc cb, IntPtr state);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);

@@ -1,6 +1,6 @@
 //! Child-window ownership, view switching and DPI-aware layout.
 mod surface;
-use super::{App, ids::*};
+use super::{App, ids::*, rows::Row};
 use crate::{drop_target, remote, terminal, win::*};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
@@ -28,9 +28,10 @@ struct Button {
     id: u16,
     hwnd: HWND,
     width: i32,
+    title: Cell<&'static str>,
 }
 
-unsafe fn toolbar(parent: HWND, specs: &[(u16, &str, i32)], visible: bool) -> Vec<Button> {
+unsafe fn toolbar(parent: HWND, specs: &[(u16, &'static str, i32)], visible: bool) -> Vec<Button> {
     specs
         .iter()
         .map(|&(id, title, width)| {
@@ -38,7 +39,12 @@ unsafe fn toolbar(parent: HWND, specs: &[(u16, &str, i32)], visible: bool) -> Ve
             if !visible {
                 ShowWindow(hwnd, SW_HIDE);
             }
-            Button { id, hwnd, width }
+            Button {
+                id,
+                hwnd,
+                width,
+                title: Cell::new(title),
+            }
         })
         .collect()
 }
@@ -115,7 +121,7 @@ impl Controls {
             search,
             EM_SETCUEBANNER,
             1,
-            wide("搜索名称、主机或用户名").as_ptr() as isize,
+            wide("搜索连接、分组或主机").as_ptr() as isize,
         );
         let buttons = toolbar(hwnd, &PROFILE_BUTTONS, true);
         let path = child(
@@ -210,17 +216,28 @@ impl App {
 
     pub(super) unsafe fn selection_changed(&self) {
         let idle = !self.activity.busy();
-        let selected = self.profile_index().is_some();
-        let root = self
-            .directory
-            .as_ref()
-            .is_some_and(|dir| remote::parent(&dir.path, dir.platform) == dir.path);
-        for button in &self.controls.buttons {
-            EnableWindow(
-                button.hwnd,
-                i32::from(idle && (button.id == ADD || selected)),
-            );
-        }
+        let Some(dir) = &self.directory else {
+            let selected = self.selected_profile_row();
+            for (button, &(_, default, _)) in self.controls.buttons.iter().zip(&PROFILE_BUTTONS) {
+                let title = match (selected, button.id) {
+                    (Some(Row::Group(_)), EDIT) => "重命名",
+                    (Some(Row::Group(_)), DELETE) => "解散",
+                    (Some(Row::Group(i)), CONNECT) if self.groups.closed(i) => "展开",
+                    (Some(Row::Group(_)), CONNECT) => "收起",
+                    _ => default,
+                };
+                if button.title.replace(title) != title {
+                    label(button.hwnd, title);
+                    invalidate(button.hwnd);
+                }
+                EnableWindow(
+                    button.hwnd,
+                    i32::from(idle && (button.id == ADD || selected.is_some())),
+                );
+            }
+            return;
+        };
+        let root = remote::parent(&dir.path, dir.platform) == dir.path;
         for button in &self.controls.remote_buttons {
             let enabled = match button.id {
                 BACK => self.can_leave(),

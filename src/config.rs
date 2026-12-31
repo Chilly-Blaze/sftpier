@@ -11,7 +11,7 @@ pub(crate) use hosts::HostPolicy;
 #[cfg(test)]
 pub(crate) use hosts::known_hosts;
 pub(crate) use profile::{Endpoint, Login, Platform, Profile};
-pub(crate) use store::Profiles;
+pub(crate) use store::{Destination, Profiles};
 
 use std::{
     collections::BTreeMap,

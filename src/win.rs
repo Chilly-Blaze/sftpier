@@ -8,7 +8,10 @@ pub(crate) mod state;
 mod theme;
 pub(crate) use graphics::{buffered, fill, font, measure, paint_text, rounded};
 pub(crate) use icons::{Icon, load_icons};
-pub(crate) use list::{column, list, row, select, selected, sort_indicator};
+pub(crate) use list::{
+    clear_selection, column, list, mark_selected, only_selected, row, select, selected,
+    sort_indicator,
+};
 pub(crate) use theme::*;
 
 pub(crate) mod memory;

@@ -1,5 +1,5 @@
 //! File-list presentation, selection and navigation.
-use super::{App, metrics::bytes, sort::Key};
+use super::{App, metrics::bytes, rows::Row, sort::Key};
 use crate::{
     remote::{Directory, Entry},
     win::*,
@@ -16,10 +16,7 @@ impl App {
     }
 
     pub(super) unsafe fn chosen(&self) -> Option<&Entry> {
-        match selected(self.controls.list).as_slice() {
-            [row] => self.entry(*row),
-            _ => None,
-        }
+        self.entry(only_selected(self.controls.list)?)
     }
 
     pub(super) unsafe fn selected_entries(&self) -> Vec<Entry> {
@@ -114,7 +111,12 @@ impl App {
                 .mtime
                 .map(time_label)
                 .unwrap_or_else(|| "—".into());
-            rows.push(index, icon, &[&entry.name, &size, &modified]);
+            rows.push(
+                Row::Item(index),
+                icon,
+                false,
+                &[&entry.name, &size, &modified],
+            );
         }
     }
 

@@ -1,6 +1,6 @@
 //! Owner-draw notifications are synchronous during layout. Only read child
 //! window data until the caller has obtained an App borrow.
-use super::{App, drag::Target, ids::*, metrics::draw_metrics, transfers::FULL};
+use super::{App, drag::Target, ids::*, metrics::draw_metrics, rows::Row, transfers::FULL};
 use crate::{terminal, win::*};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
@@ -63,12 +63,26 @@ impl App {
             CDDS_ITEMPREPAINT => {
                 let row = draw.nmcd.dwItemSpec;
                 draw.clrText = INK;
-                draw.clrTextBk = if self.drag.target == Target::Folder(row) {
+                draw.clrTextBk = if self.drag.target == Target::Folder(row)
+                    || matches!(self.rows.get(row), Some(Row::Group(_)))
+                {
                     BLUSH
                 } else {
                     self.rows.background(row)
                 };
-                Some(CDRF_NEWFONT as isize)
+                let feedback = self.reorder.as_ref().is_some_and(|drag| drag.marks(row));
+                let flags = if feedback {
+                    CDRF_NEWFONT | CDRF_NOTIFYPOSTPAINT
+                } else {
+                    CDRF_NEWFONT
+                };
+                Some(flags as isize)
+            }
+            CDDS_ITEMPOSTPAINT => {
+                if let Some(drag) = &self.reorder {
+                    drag.paint(self.controls.list, draw.nmcd.hdc, draw.nmcd.dwItemSpec);
+                }
+                None
             }
             _ => None,
         }

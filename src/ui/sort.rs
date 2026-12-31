@@ -1,6 +1,6 @@
 //! Sort the view, never the server snapshot or saved connection order.
 use super::App;
-use crate::win::{selected, sort_indicator};
+use crate::win::sort_indicator;
 use std::cmp::Ordering;
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -58,7 +58,7 @@ impl Sort {
 
 impl App {
     pub(super) unsafe fn sort_by_column(&mut self, column: i32) {
-        if !(0..3).contains(&column) || self.drag.outgoing() {
+        if !(0..3).contains(&column) || self.drag.outgoing() || self.reorder.is_some() {
             return;
         }
         self.sort = self.sort.next(column as usize);
@@ -70,10 +70,7 @@ impl App {
         };
         sort_indicator(list, indicator);
         if self.directory.is_some() {
-            let selection = selected(list)
-                .into_iter()
-                .filter_map(|i| self.rows.index(i))
-                .collect();
+            let selection = self.rows.selection(list);
             self.render_entries();
             self.rows.restore(list, selection);
         } else {
