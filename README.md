@@ -26,7 +26,7 @@ https://github.com/user-attachments/assets/f2167c6b-04ba-4d65-83e4-b7e1999de2a4
 
 ## 第一次连接
 
-在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，使用精简标准库打包后约 **374 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
+在 Windows 10（1607 及以上）或 Windows 11 的 x64 电脑上运行 `sftpier.exe`。轻栈免安装，使用精简标准库打包后约 **370 KiB**。开始前，请确认服务器已开启 SFTP，并允许使用 SSH 密码或密钥登录。
 
 1. 打开轻栈，点 **＋ 新建连接**。给连接起个容易辨认的名称，例如“西岸”。
 2. 选择**远程主机**的系统，填入主机名或 IP、端口（默认 `22`）、用户名。选择 **密码** 或 **私钥文件** 登录。私钥文件留空时，轻栈先尝试 SSH 代理，再尝试输入框提示的默认路径。默认在 `%USERPROFILE%\.ssh` 目录下依次查找 `id_rsa`、`id_ed25519`、`id_ecdsa`，选取首个存在的文件。也可点 **浏览…** 指定 OpenSSH 格式的 RSA、Ed25519、ECDSA 私钥或 RSA PEM 私钥（PKCS#1、PKCS#8）。带口令的 OpenSSH 私钥需要先加载到 SSH 代理。

@@ -1,7 +1,7 @@
 //! Decode a restricted USTAR stream against the preflighted manifest.
 //! Only indices and bounded content reach a consumer, never a path from tar.
 use crate::remote::{Result, failure, join};
-use std::{collections::BTreeMap, io::Read};
+use std::io::Read;
 
 pub(in crate::transfer) const BLOCK: usize = 512;
 
@@ -12,17 +12,50 @@ pub(in crate::transfer) struct Member<'a> {
     pub modified: Option<u64>,
 }
 
-pub(in crate::transfer) struct Manifest<'a>(BTreeMap<&'a str, (usize, Member<'a>)>);
+struct Expected<'a> {
+    member: Member<'a>,
+    index: Option<usize>,
+}
+
+/// The expected paths are fixed before transfer. Sort once, then consume
+/// the original plan index in place so a second occurrence cannot match.
+pub(in crate::transfer) struct Manifest<'a> {
+    entries: Vec<Expected<'a>>,
+    remaining: usize,
+}
 
 impl<'a> Manifest<'a> {
     pub(in crate::transfer) fn new(members: impl Iterator<Item = Member<'a>>) -> Result<Self> {
-        let mut entries = BTreeMap::new();
-        for (index, member) in members.enumerate() {
-            if entries.insert(member.name, (index, member)).is_some() {
-                return Err(failure("打包清单条目重复。"));
-            }
+        let mut entries: Vec<_> = members
+            .enumerate()
+            .map(|(index, member)| Expected {
+                member,
+                index: Some(index),
+            })
+            .collect();
+        entries.sort_unstable_by_key(|entry| entry.member.name);
+        if !entries.is_sorted_by(|a, b| a.member.name < b.member.name) {
+            return Err(failure("打包清单条目重复。"));
         }
-        Ok(Self(entries))
+        Ok(Self {
+            remaining: entries.len(),
+            entries,
+        })
+    }
+
+    pub(in crate::transfer) fn take(&mut self, name: &str) -> Option<(usize, &Member<'a>)> {
+        let pos = self
+            .entries
+            .binary_search_by_key(&name, |entry| entry.member.name)
+            .ok()?;
+        let entry = &mut self.entries[pos];
+        let index = entry.index.take()?;
+        self.remaining -= 1;
+        Some((index, &entry.member))
+    }
+
+    pub(in crate::transfer) fn is_empty(&self) -> bool {
+        self.remaining == 0
     }
 
     pub(super) fn read(
@@ -32,13 +65,12 @@ impl<'a> Manifest<'a> {
         consume: &mut dyn FnMut(usize, &mut dyn Read) -> Result<()>,
     ) -> Result<()> {
         let mut block = [0; BLOCK];
-        while !self.0.is_empty() {
+        while !self.is_empty() {
             check()?;
             input.read_exact(&mut block)?;
             let (name, dir, size, modified) = parse_header(&block)?;
             let (index, item) = self
-                .0
-                .remove(name.as_str())
+                .take(&name)
                 .ok_or_else(|| failure("打包流包含未知条目。"))?;
             if dir != item.dir
                 || size != item.size
@@ -141,6 +173,26 @@ fn parse_header(block: &[u8; BLOCK]) -> Result<(String, bool, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_indices_are_unique_and_consumed_once() {
+        let file = |name| Member {
+            name,
+            dir: false,
+            size: 0,
+            modified: None,
+        };
+        assert!(Manifest::new(["b", "a", "b"].into_iter().map(file)).is_err());
+        let mut pending = Manifest::new(["项目/b", "a", "A"].into_iter().map(file)).unwrap();
+        assert!(pending.take("missing").is_none());
+        assert_eq!(pending.take("a").unwrap().0, 1);
+        assert!(pending.take("a").is_none());
+        assert_eq!(pending.take("A").unwrap().0, 2);
+        assert!(!pending.is_empty());
+        assert_eq!(pending.take("项目/b").unwrap().0, 0);
+        assert!(pending.is_empty());
+        assert!(pending.take("项目/b").is_none());
+    }
 
     #[test]
     fn manifest_rejects_mismatches_before_exposing_content() {

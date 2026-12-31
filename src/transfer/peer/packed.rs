@@ -10,7 +10,6 @@ use crate::{
     },
 };
 use std::{
-    collections::BTreeMap,
     io::{BufReader, BufWriter, Read, Write},
     path::Path,
 };
@@ -21,6 +20,15 @@ const FAILED: u32 = END - 1;
 pub(super) fn eligible(plan: &Plan) -> bool {
     plan.nodes.iter().all(|n| n.size < 1 << 33)
         && plan.nodes.iter().filter(|n| !n.dir).count() >= archive::MIN_FILES
+}
+
+fn archive_manifest(plan: &Plan) -> Result<Manifest<'_>> {
+    Manifest::new(plan.nodes.iter().map(|node| Member {
+        name: &node.path,
+        dir: node.dir,
+        size: node.size,
+        modified: node.modified,
+    }))
 }
 
 pub(super) fn send(
@@ -35,12 +43,7 @@ pub(super) fn send(
     let result = (|| -> Result<()> {
         stop.reconnect(remote)?;
         let channel = archive::pack(remote, stop, &plan.source, plan.roots().map(|n| &n.path))?;
-        let manifest = Manifest::new(plan.nodes.iter().map(|n| Member {
-            name: &n.path,
-            dir: n.dir,
-            size: n.size,
-            modified: n.modified,
-        }))?;
+        let manifest = archive_manifest(plan)?;
         progress.start(Phase::PackedRelay);
         let mut buffer = vec![0; CHUNK];
         archive::read_archive(channel, stop, manifest, &mut |index, reader| {
@@ -218,7 +221,7 @@ fn receive_chunks(
 // A directory listing verifies a whole batch of files in one operation. Restore
 // attributes individually only where the target's tar/umask changed them.
 pub(super) fn verify(remote: &Remote, plan: &Plan, stage: &str, stop: &Stop) -> Result<bool> {
-    let mut expected: BTreeMap<_, _> = plan.nodes.iter().map(|n| (n.path.as_str(), n)).collect();
+    let mut expected = archive_manifest(plan)?;
     let mut restore = Vec::new();
     for dir in
         std::iter::once("").chain(plan.nodes.iter().filter(|n| n.dir).map(|n| n.path.as_str()))
@@ -234,9 +237,10 @@ pub(super) fn verify(remote: &Remote, plan: &Plan, stage: &str, stop: &Stop) -> 
             } else {
                 join(dir, &entry.name)
             };
-            let Some(node) = expected.remove(path.as_str()) else {
+            let Some((index, _)) = expected.take(&path) else {
                 return Ok(false);
             };
+            let node = &plan.nodes[index];
             let stat = entry.stat;
             if !node.matches(&stat) {
                 return Ok(false);
