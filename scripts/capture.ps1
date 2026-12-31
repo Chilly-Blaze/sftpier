@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$Stage,
-    [string]$Binary = 'target/release/sftpier.exe',
+    [string]$Binary = 'target/debug/sftpier.exe',
     [ValidateSet('connections','resized','new','new-windows','new-key','password','advanced','probe-ok','probe-key','probe-fail','probe-jump','jump-edit','remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict','monitor-linux','monitor-windows','monitor-unavailable','terminal-right','terminal-bottom')][string]$View = 'connections',
     [int]$Width = 960,
     [string]$FixturePort,
@@ -14,6 +14,8 @@ $destination = Join-Path $root '.verify'
 $env:TEMP = Join-Path $root '.work\tmp'
 $env:TMP = $env:TEMP
 [void][IO.Directory]::CreateDirectory($env:TEMP)
+$binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
+& "$PSScriptRoot/check-binary.ps1" -Binary $binary -Verification
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
 using System;
@@ -121,12 +123,10 @@ function Save-WindowImage([IntPtr]$handle, [string]$FileName) {
 $appArguments = @('--verify-ui')
 if ($View -in 'remote','shared','upload','unknown','remote-new','filter','transfers','edit','conflict' -or $View.StartsWith('monitor-') -or $View.StartsWith('terminal-')) {
     if (!$FixturePort) { throw 'FixturePort is required for a remote capture.' }
-    if (!$PSBoundParameters.ContainsKey('Binary')) { $Binary = 'target/debug/sftpier.exe' }
     $appArguments = @('--verify-server', $FixturePort, $View)
     if ($View -eq 'conflict') { $appArguments[2] = 'edit' }
     if ($View -eq 'shared') { $appArguments[2] = 'remote' }
 }
-$binary = (Resolve-Path -LiteralPath (Join-Path $root $Binary)).Path
 $process = Start-Process -FilePath $binary -WorkingDirectory $root -ArgumentList $appArguments -PassThru -WindowStyle Hidden
 try {
     $main = Get-WindowHandle $process.Id 'SftPier.Main'

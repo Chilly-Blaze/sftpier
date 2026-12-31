@@ -176,9 +176,11 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 .\target\release\sftpier.exe
 ```
 
-运行 `pwsh -NoProfile -File scripts/package.ps1` 可同时生成原生版和压缩版 `target\dist\sftpier.exe`。首次打包会把固定版本的 UPX 下载到 `.work` 并校验 SHA-256。脚本会检查压缩完整性并输出成品大小。
+运行 `pwsh -NoProfile -File scripts/package.ps1` 可同时生成原生版和压缩版 `target\dist\sftpier.exe`。首次打包会把固定版本的 UPX 下载到 `.work` 并校验 SHA-256。脚本会检查原生版是否包含验收参数、测试标记或本机项目路径，再检查压缩完整性并输出成品大小。
 
 打包时使用 `panic=abort`，并在 `.work/package` 下为 ssh2 0.9.7 生成兼容副本，使非 UTF-8 文件名可以正常跳过。发布版静态链接 SSH 库，省去应用从未启用的 SSH 传输层压缩代码。远程 tar 打包传输独立运行。登录签名使用依赖库提供的精简版 Ed25519 和 SHA-512 实现，文件校验保留 SHA-256 硬件加速。
+
+打包后运行 `pwsh -NoProfile -File scripts/smoke.ps1` 可验证两种成品均能启动、创建连接列表并正常退出。此检查只读当前配置，发现程序旁有可能触发迁移的旧数据目录时会停止。
 
 轻栈使用 Win32、DWM 和 Common Controls v6。桌面验收在 Windows 11 上完成。替换图标时请将 [SVG 源图](./assets/sftpier.svg) 导出为多尺寸 `assets/sftpier.ico`，关闭正在运行的发布版后重新打包。
 
@@ -195,7 +197,7 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 .\.work\python\Scripts\python.exe -B scripts/sftp-fixture.py .work/fixture --jump
 ```
 
-再在项目根目录运行测试和截图脚本。连接页和连通测试默认使用原生发布版。远程页面的自动登录、样例上传和编辑仅编入启用 `verify-ui` 的验收版，截图脚本默认从 `target\debug\sftpier.exe` 启动这些场景。用 `-View shared` 可验证两个窗口能同时打开同一连接。截图与控件坐标保存在 `.verify`。
+再在项目根目录运行测试和截图脚本。所有截图（含连接页和连通测试）均要求启用 `verify-ui`。验收参数、隔离目录和样例操作仅编入验收版，脚本会在启动前检查程序，默认从 `target\debug\sftpier.exe` 启动这些场景。用 `-View shared` 可验证两个窗口能同时打开同一连接。截图与控件坐标保存在 `.verify`。
 
 ```powershell
 $env:SFTPIER_FIXTURE_PORT = Get-Content .work/fixture/port

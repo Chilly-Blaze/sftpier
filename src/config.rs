@@ -257,6 +257,7 @@ pub struct Profiles {
 
 // Serialize read-modify-replace across windows, including first-use host pins.
 pub fn data_lock(base: &Path) -> io::Result<File> {
+    fs::create_dir_all(base)?;
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -273,12 +274,16 @@ impl Profiles {
     }
 
     fn open_migrating(base: PathBuf, legacy: &Path) -> io::Result<Self> {
-        fs::create_dir_all(&base)?;
+        // Normal startup is read-only. Only migration and writes need the lock.
+        if !legacy.try_exists()? {
+            let store = Store::read(&base)?.unwrap_or_default();
+            return Ok(Self { base, store });
+        }
         let _lock = data_lock(&base)?;
         if let Some(store) = Store::read(&base)? {
             return Ok(Self { base, store });
         }
-        if !legacy.try_exists()? || legacy.canonicalize()? == base.canonicalize()? {
+        if legacy.canonicalize()? == base.canonicalize()? {
             return Ok(Self {
                 base,
                 store: Store::default(),
@@ -324,6 +329,7 @@ impl Profiles {
         })
     }
 
+    #[cfg(any(test, feature = "verify-ui"))]
     pub fn open_at(base: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&base)?;
         let store = Store::read(&base)?.unwrap_or_default();
@@ -437,6 +443,29 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join(".work")
             .join(crate::editor::unique_id())
+    }
+
+    #[test]
+    fn startup_without_legacy_data_only_creates_files_on_first_write() -> io::Result<()> {
+        let root = sandbox();
+        let base = root.join(DATA_DIR);
+        let mut profiles = Profiles::open_migrating(base.clone(), &root.join("absent"))?;
+        assert!(!profiles.refresh()?);
+        assert!(!base.exists());
+        profiles.change(
+            None,
+            Some(Profile::new(
+                "sample".into(),
+                "localhost".into(),
+                22,
+                "user".into(),
+                ".".into(),
+                Login::Key(PathBuf::new()),
+                None,
+            )?),
+        )?;
+        assert!(base.join(CONNECTIONS).is_file());
+        fs::remove_dir_all(root)
     }
 
     #[test]

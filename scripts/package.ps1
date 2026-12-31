@@ -63,6 +63,7 @@ $output = Join-Path $dist 'sftpier.exe'
 [void][IO.Directory]::CreateDirectory($dist)
 $pending = Join-Path $dist "sftpier-$PID.exe"
 $zip = Join-Path $env:TEMP "$name-$PID.zip"
+& "$PSScriptRoot/check-binary.ps1" -Binary $native
 try {
     if (!(Test-Path -LiteralPath $upx)) {
         Invoke-WebRequest -Uri $url -OutFile $zip -TimeoutSec 120

@@ -16,6 +16,17 @@ if (!$env:RC -and !(Get-Command rc.exe -ErrorAction SilentlyContinue)) {
 
 # Let LINK discard unreferenced data from libssh2 and zlib in release builds.
 if ($args -contains '--release') {
+    # Cargo merges these flags with the target cfg in .cargo/config.toml.
+    # A TOML string keeps spaces in the checkout path inside one argument.
+    $flags = @(
+        "--remap-path-prefix=$root=."
+        "--remap-path-prefix=$env:CARGO_HOME\registry\src=deps"
+    ) | ConvertTo-Json -Compress
+    # Keep all --config values on the same side of Cargo's subcommand.
+    $release = [array]::IndexOf($args, '--release')
+    $options = [Collections.Generic.List[string]]::new([string[]]$args)
+    $options.Insert($release, "--config=target.x86_64-pc-windows-msvc.rustflags=$flags")
+    $args = $options.ToArray()
     $env:CFLAGS_x86_64_pc_windows_msvc = "/Gw /Zc:inline $env:CFLAGS_x86_64_pc_windows_msvc".Trim()
 }
 

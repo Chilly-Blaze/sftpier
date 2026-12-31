@@ -20,6 +20,24 @@ use windows_sys::Win32::{
     UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[cfg(feature = "verify-ui")]
+mod verify;
+
+struct Startup {
+    profiles: Profiles,
+    #[cfg(feature = "verify-ui")]
+    scenario: Option<verify::Scenario>,
+}
+
+#[cfg(not(feature = "verify-ui"))]
+impl Startup {
+    fn open() -> io::Result<Self> {
+        Ok(Self {
+            profiles: Profiles::open()?,
+        })
+    }
+}
+
 pub(crate) const LIST: u16 = 100;
 const STATUS: u16 = 101;
 const TIMER: usize = 1;
@@ -68,6 +86,8 @@ const PROFILE_BUTTONS: [(u16, &str, i32); 4] = [
 ];
 
 struct App {
+    #[cfg(feature = "verify-ui")]
+    scenario: Option<verify::Scenario>,
     list: HWND,
     status: HWND,
     search: HWND,
@@ -108,7 +128,7 @@ struct App {
 }
 
 impl App {
-    unsafe fn new(hwnd: HWND, profiles: Profiles) -> Self {
+    unsafe fn new(hwnd: HWND, startup: Startup) -> Self {
         let list = list(hwnd, LIST);
         column(list, 0, "名称", scale(hwnd, 240));
         column(list, 1, "主机", scale(hwnd, 280));
@@ -187,7 +207,9 @@ impl App {
             close_filter,
             filtering: false,
             buttons,
-            profiles,
+            profiles: startup.profiles,
+            #[cfg(feature = "verify-ui")]
+            scenario: startup.scenario,
             filtered: Vec::new(),
             path,
             remote_buttons,
@@ -220,6 +242,10 @@ impl App {
         };
         app.fonts(hwnd);
         app.populate();
+        #[cfg(feature = "verify-ui")]
+        if let Some(scenario) = &app.scenario {
+            app.start_connection(scenario.profile.clone());
+        }
         app
     }
 
@@ -718,43 +744,8 @@ impl App {
                 self.switch(hwnd, true);
                 self.render_directory();
                 #[cfg(feature = "verify-ui")]
-                if verify_port().is_some() {
-                    match std::env::args().nth(3).as_deref() {
-                        Some("edit") => self.open_file(hwnd, "SftPier-verify-edit.txt"),
-                        Some("transfers") => {
-                            if let Some(entry) = self
-                                .directory
-                                .as_ref()
-                                .and_then(|dir| {
-                                    dir.entries.iter().find(|entry| entry.name == "archive.bin")
-                                })
-                                .cloned()
-                            {
-                                self.launch_transfer(
-                                    hwnd,
-                                    Transfer::Download {
-                                        entries: vec![entry],
-                                        source: "/".into(),
-                                        target: self.profiles.base.clone(),
-                                    },
-                                );
-                            }
-                        }
-                        Some("unknown") => self.open_file(hwnd, "archive.bin"),
-                        Some("upload") => {
-                            let file = self.profiles.base.join("README.txt");
-                            if std::fs::write(&file, b"upload test").is_ok() {
-                                self.launch_transfer(
-                                    hwnd,
-                                    Transfer::Upload {
-                                        paths: vec![file],
-                                        target: "/".into(),
-                                    },
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
+                if let Some(scenario) = self.scenario.take() {
+                    self.verify_ready(hwnd, &scenario.view);
                 }
             }
             Event::Browsed(dir) => {
@@ -1762,29 +1753,11 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     if msg == WM_CREATE {
         configure(hwnd);
         let create = &mut *(lp as *mut CREATESTRUCTW);
-        let profiles = &mut *create.lpCreateParams.cast::<Option<Profiles>>();
-        let app = Box::new(RefCell::new(App::new(hwnd, profiles.take().unwrap())));
+        let startup = &mut *create.lpCreateParams.cast::<Option<Startup>>();
+        let app = Box::new(RefCell::new(App::new(hwnd, startup.take().unwrap())));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
         SetTimer(hwnd, TIMER, 15, None);
         SetTimer(hwnd, POLL, 45, None);
-        #[cfg(feature = "verify-ui")]
-        if let Some(port) = verify_port() {
-            let mut profile = Profile::new(
-                "本地验收服务器".into(),
-                "127.0.0.1".into(),
-                port,
-                "fixture".into(),
-                "/".into(),
-                zeroize::Zeroizing::new("loopback-fixture".into()),
-                None,
-            )
-            .unwrap();
-            if std::env::args().nth(3).as_deref() == Some("monitor-windows") {
-                profile.platform = Platform::Windows;
-            }
-            let cell = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>);
-            cell.borrow_mut().start_connection(profile);
-        }
         return 0;
     }
     // SetWindowText can repaint synchronously while App is already borrowed.
@@ -2153,37 +2126,6 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-#[cfg(feature = "verify-ui")]
-fn verify_port() -> Option<u16> {
-    let mut args = std::env::args_os().skip(1);
-    (args.next()? == "--verify-server").then_some(())?;
-    args.next()?.to_str()?.parse().ok()
-}
-
-fn startup_profiles() -> io::Result<Profiles> {
-    let port = match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(|s| s.to_str())
-    {
-        Some("--verify-ui") => 0,
-        Some("--verify-server") => {
-            #[cfg(feature = "verify-ui")]
-            {
-                verify_port().ok_or(io::ErrorKind::InvalidInput)?
-            }
-            #[cfg(not(feature = "verify-ui"))]
-            return Err(io::Error::other("请使用 verify-ui 功能构建回环验收版本。"));
-        }
-        _ => return Profiles::open(),
-    };
-    Profiles::open_at(
-        std::env::current_dir()?
-            .join(".work")
-            .join(format!("verify-ui-{port}-{}", std::process::id())),
-    )
-}
-
 pub fn run() -> io::Result<()> {
     unsafe {
         let _ole = drop_target::Ole::init()?;
@@ -2195,7 +2137,7 @@ pub fn run() -> io::Result<()> {
         register("SftPier.Main", Some(window))?;
         terminal::register_window()?;
         dialog::register_form()?;
-        let mut profiles = Some(startup_profiles()?);
+        let mut startup = Some(Startup::open()?);
         let hwnd = CreateWindowExW(
             0,
             wide("SftPier.Main").as_ptr(),
@@ -2208,7 +2150,7 @@ pub fn run() -> io::Result<()> {
             null_mut(),
             null_mut(),
             instance(),
-            (&mut profiles as *mut Option<Profiles>).cast(),
+            (&mut startup as *mut Option<Startup>).cast(),
         );
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
