@@ -1,7 +1,14 @@
 //! Run OpenSSH sftp on one server, pinning the other server's negotiated
 //! public key. Only batch commands cross the client, never file contents.
-use super::exec::Exec;
-use super::*;
+use super::{Endpoint, Link, Plan};
+use crate::{
+    config::Platform,
+    remote::{Remote, Result, failure, join},
+    storage::unique_id,
+    transfer::exec::Exec,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{io::Write, path::Path, time::Duration};
 
 fn command(peer: &Endpoint, pin: Option<&str>) -> Result<(String, String)> {
     let safe = |s: &str| {
@@ -88,7 +95,7 @@ pub(super) fn copy(
     // and per-file round trips while bounding a hung exec channel.
     let mut budget = Duration::from_secs(120);
     for node in plan.nodes.iter().filter(|n| !n.dir) {
-        check_stop(link.stop)?;
+        link.stop.check()?;
         budget = budget.saturating_add(Duration::from_secs(1 + node.size / 65536));
         let from = join(&plan.source, &node.path);
         let to = join(stage, &node.path);
@@ -132,7 +139,7 @@ fn execute(
     let mut channel = Exec::open(remote, link.stop, command)?;
     channel.require_process_exit();
     for chunk in batch.as_bytes().chunks(32768) {
-        check_stop(link.stop)?;
+        link.stop.check()?;
         link.available()?;
         channel.write_all(chunk)?;
     }

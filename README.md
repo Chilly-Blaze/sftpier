@@ -191,7 +191,9 @@ pwsh -NoProfile -File scripts/cargo.ps1 build --release --locked
 
 `scripts/cargo.ps1` 将依赖缓存、构建输出与临时目录限制在项目内。运行基本测试用 `pwsh -NoProfile -File scripts/cargo.ps1 test --locked`。
 
-回环测试需要项目内的 Python 和 Paramiko。先在单独的终端启动仅监听 `127.0.0.1` 的测试服务。
+回环测试需要项目内的 Python 和 Paramiko。准备好依赖后，可用 `pwsh -NoProfile -File scripts/test.ps1` 一次运行完整离线回归，包括打包成功、失败回退、慢速接收、超时和取消。脚本会逐个启动独立的本地服务，退出后清理成功用例的服务目录。
+
+手动截图时，先在单独的终端启动仅监听 `127.0.0.1` 的测试服务。
 
 ```powershell
 .\.work\python\Scripts\python.exe -B scripts/sftp-fixture.py .work/fixture --jump

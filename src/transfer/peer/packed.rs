@@ -1,13 +1,20 @@
 //! Only manifest indices and bounded file chunks cross the pipe. Neither tar
 //! headers nor the remote shell's output are forwarded to the other host.
-use super::*;
-use archive::BLOCK;
+use super::{Link, Plan, Request, link::read_frame};
+use crate::{
+    file_io::CHUNK,
+    remote::{Remote, Result, failure, join},
+    transfer::{
+        Phase, Reporter, Stop,
+        archive::{self, BLOCK, Manifest, Member},
+    },
+};
 use std::{
     collections::BTreeMap,
-    io::{BufReader, BufWriter},
+    io::{BufReader, BufWriter, Read, Write},
+    path::Path,
 };
 
-const CHUNK: usize = 128 * 1024;
 const END: u32 = u32::MAX;
 const FAILED: u32 = END - 1;
 
@@ -20,69 +27,45 @@ pub(super) fn send(
     remote: &mut Remote,
     plan: &Plan,
     link: &mut Link,
-    progress: &mut Progress,
-    report: &mut impl FnMut(Progress),
+    progress: &mut Reporter,
     send_detail: bool,
 ) -> Result<()> {
     let stop = link.stop;
     let mut pipe = BufWriter::with_capacity(CHUNK, link);
-    let mut last = Instant::now() - Duration::from_secs(1);
     let result = (|| -> Result<()> {
-        remote.ensure_connected_if(|| check_stop(stop))?;
-        stop.bind(remote)?;
-        let mut channel = archive::pack(remote, stop, &plan.source, plan.roots().map(|n| &n.path))?;
-        let mut reader = BufReader::with_capacity(CHUNK, &mut channel);
-        let mut expected: BTreeMap<_, _> = plan
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(index, node)| (node.path.as_str(), index))
-            .collect();
-        let mut block = [0; BLOCK];
+        stop.reconnect(remote)?;
+        let channel = archive::pack(remote, stop, &plan.source, plan.roots().map(|n| &n.path))?;
+        let manifest = Manifest::new(plan.nodes.iter().map(|n| Member {
+            name: &n.path,
+            dir: n.dir,
+            size: n.size,
+            modified: n.modified,
+        }))?;
+        progress.start(Phase::PackedRelay);
         let mut buffer = vec![0; CHUNK];
-        while !expected.is_empty() {
-            check_stop(stop)?;
-            reader.read_exact(&mut block)?;
-            let (path, dir, size, modified) = archive::parse_header(&block)?;
-            let index = expected
-                .remove(path.as_str())
-                .ok_or_else(|| failure("打包流包含未知条目。"))?;
-            let node = &plan.nodes[index];
-            if dir != node.dir
-                || size != node.size
-                || (!dir && node.modified.is_some_and(|t| t != modified))
-            {
-                return Err(failure("远端文件发生变化。"));
-            }
-            progress.item = format!("打包中转 · {path}");
-            let mut left = size;
+        archive::read_archive(channel, stop, manifest, &mut |index, reader| {
+            let mut left = plan.nodes[index].size;
             loop {
-                check_stop(stop)?;
+                stop.check()?;
                 if pipe.get_ref().available()? != 0 {
                     return Err(failure("目标端已停止解包。"));
                 }
                 let len = left.min(CHUNK as u64) as usize;
-                // Read a complete chunk before announcing it. Even a truncated
-                // source can then send FAILED at the next index boundary.
+                // A truncated source can still send FAILED at the next index boundary.
                 reader.read_exact(&mut buffer[..len])?;
                 pipe.write_all(&(index as u32).to_le_bytes())?;
                 pipe.write_all(&buffer[..len])?;
-                if len > 0 {
-                    update(len as u64, progress, &mut last, report);
-                }
                 left -= len as u64;
+                progress.advance(len as u64, usize::from(left == 0));
                 if left == 0 {
                     break;
                 }
             }
-            reader.read_exact(&mut block[..archive::padding(size)])?;
-            progress.done += 1;
-        }
-        archive::check_end(reader)?;
-        archive::finish(channel)
+            Ok(())
+        })
     })();
-    check_stop(stop)?;
-    let result = archive::with_position(result, progress);
+    stop.check()?;
+    let result = archive::with_position(result, &progress.state);
     let status = if result.is_ok() { END } else { FAILED };
     pipe.write_all(&status.to_le_bytes())?;
     // Flushing a Windows named pipe waits for the consumer. Only flush the
@@ -92,7 +75,7 @@ pub(super) fn send(
         if send_detail {
             link.frame(&error.to_string())?;
         }
-        archive::fallback(progress, report, error.as_ref());
+        progress.fallback(error.as_ref());
     }
     Ok(())
 }
@@ -102,8 +85,7 @@ pub(super) fn receive(
     plan: &Plan,
     stage: &str,
     link: &mut Link,
-    progress: &mut Progress,
-    report: &mut impl FnMut(Progress),
+    progress: &mut Reporter,
 ) -> Result<Option<String>> {
     let stop = link.stop;
     let channel = match archive::unpack(remote, stop, stage) {
@@ -116,14 +98,14 @@ pub(super) fn receive(
         &Request::Pack
     })?;
     let mut writer = BufWriter::with_capacity(CHUNK, channel);
-    let received = receive_chunks(plan, link, progress, report, &mut writer);
+    let received = receive_chunks(plan, link, progress, &mut writer);
     // Wait for the extractor to stop before cleaning its directory, including
     // on cancellation or when only part of the archive was transmitted.
     let (channel, _) = writer.into_parts();
     match received {
         Ok(None) => {
             let finished = channel.finish_input("tar");
-            Ok(archive::with_position(finished, progress)
+            Ok(archive::with_position(finished, &progress.state)
                 .err()
                 .map(|e| e.to_string()))
         }
@@ -137,20 +119,19 @@ pub(super) fn receive(
 fn receive_chunks(
     plan: &Plan,
     link: &mut Link,
-    progress: &mut Progress,
-    report: &mut impl FnMut(Progress),
+    progress: &mut Reporter,
     writer: &mut impl Write,
 ) -> Result<Option<String>> {
     let stop = link.stop;
     let mut reader = BufReader::with_capacity(CHUNK, link);
     let mut buffer = vec![0; CHUNK];
-    let mut last = Instant::now() - Duration::from_secs(1);
+    progress.start(Phase::PackedRelay);
     let mut seen = vec![false; plan.nodes.len()];
     let mut write_error = None;
     let mut left = 0;
     let mut current = 0;
     loop {
-        check_stop(stop)?;
+        stop.check()?;
         let mut bytes = [0; 4];
         reader.read_exact(&mut bytes)?;
         let index = u32::from_le_bytes(bytes);
@@ -161,7 +142,7 @@ fn receive_chunks(
                 }
                 let mut len = [0; 4];
                 reader.read_exact(&mut len)?;
-                let source_error: String = super::read_frame(&mut reader, len, 128 * 1024)?;
+                let source_error: String = read_frame(&mut reader, len, 128 * 1024)?;
                 return Ok(Some(write_error.unwrap_or(source_error)));
             }
             END => break,
@@ -180,7 +161,6 @@ fn receive_chunks(
             seen[i] = true;
             current = i;
             left = node.size;
-            progress.item = format!("打包中转 · {}", node.path);
         } else if current != i {
             return Err(failure("打包流条目不完整。"));
         }
@@ -208,25 +188,24 @@ fn receive_chunks(
             writer.write_all(&buffer[..len])?;
             if left == 0 {
                 writer.write_all(&[0; BLOCK][..archive::padding(node.size)])?;
-                progress.done += 1;
             }
             Ok(())
         };
         if let Err(error) = write_chunk() {
             // Drain through the terminator before returning to JSON control frames.
             reader.get_mut().frame(&Request::AbortPack)?;
-            write_error = archive::with_position::<()>(Err(error), progress)
+            write_error = archive::with_position::<()>(Err(error), &progress.state)
                 .err()
                 .map(|e| e.to_string());
-        } else if len > 0 {
-            update(len as u64, progress, &mut last, report);
+        } else {
+            progress.advance(len as u64, usize::from(left == 0));
         }
     }
-    check_stop(stop)?;
+    stop.check()?;
     if write_error.is_some() {
         return Ok(write_error);
     }
-    if left != 0 || progress.done != plan.nodes.len() {
+    if left != 0 || progress.state.done != plan.nodes.len() {
         return Ok(Some("打包流条目不完整。".into()));
     }
     Ok(writer
@@ -244,7 +223,7 @@ pub(super) fn verify(remote: &Remote, plan: &Plan, stage: &str, stop: &Stop) -> 
     for dir in
         std::iter::once("").chain(plan.nodes.iter().filter(|n| n.dir).map(|n| n.path.as_str()))
     {
-        check_stop(stop)?;
+        stop.check()?;
         let (entries, skipped) = remote.entries(&join(stage, dir))?;
         if skipped != 0 {
             return Ok(false);
@@ -259,9 +238,7 @@ pub(super) fn verify(remote: &Remote, plan: &Plan, stage: &str, stop: &Stop) -> 
                 return Ok(false);
             };
             let stat = entry.stat;
-            if !(node.dir && stat.is_dir()
-                || !node.dir && stat.is_file() && stat.size == Some(node.size))
-            {
+            if !node.matches(&stat) {
                 return Ok(false);
             }
             if node.mode != stat.perm.map(|m| m & 0o777) || node.modified != stat.mtime {
@@ -273,7 +250,7 @@ pub(super) fn verify(remote: &Remote, plan: &Plan, stage: &str, stop: &Stop) -> 
         return Ok(false);
     }
     for node in restore.into_iter().rev() {
-        check_stop(stop)?;
+        stop.check()?;
         node.restore(remote, Path::new(&join(stage, &node.path)))?;
     }
     Ok(true)

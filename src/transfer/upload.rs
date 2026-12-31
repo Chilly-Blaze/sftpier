@@ -1,9 +1,9 @@
 //! Resolve collisions before transferring any data. Never truncate an existing
 //! file: stage replacements next to their targets and publish only after success.
-use super::{CollisionChoice, Created, Remote, Result, Stop, check_stop, failure, join};
+use super::{CollisionChoice, Stop, cleanup::Journal};
 use crate::{
     config::Platform,
-    remote::{Version, require_leaf},
+    remote::{Remote, Result, Version, failure, join, require_leaf},
     storage::unique_id,
 };
 use std::{
@@ -47,7 +47,7 @@ pub(super) fn destination(
     let meta = fs::symlink_metadata(local)?;
     let mut name = leaf.to_owned();
     loop {
-        check_stop(stop)?;
+        stop.check()?;
         require_leaf(&name)?;
         let target = join(directory, &name);
         let id = if remote.platform == Platform::Windows {
@@ -97,10 +97,10 @@ pub(super) fn publish(
     remote: &Remote,
     pending: &Replacements,
     stop: &Stop,
-    created: &mut Vec<Created>,
+    journal: &mut Journal,
 ) -> Result<()> {
     for (index, (stage, item)) in pending.iter().enumerate() {
-        check_stop(stop)?;
+        stop.check()?;
         let current = remote
             .inspect(&item.target)?
             .filter(|s| s.is_file())
@@ -112,7 +112,7 @@ pub(super) fn publish(
                 item.target
             )));
         }
-        check_stop(stop)?;
+        stop.check()?;
         if let Err(e) = remote.replace(stage, &item.target) {
             return Err(failure(format!(
                 "无法覆盖 {}，已完成 {index} 个替换。{e}",
@@ -120,7 +120,7 @@ pub(super) fn publish(
             )));
         }
         // Never remove a published file during rollback of a later replacement.
-        created.retain(|entry| !matches!(entry, Created::Remote(path, _) if path == stage));
+        journal.published(stage);
     }
     Ok(())
 }

@@ -363,7 +363,10 @@ def main():
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         options.port = listener.getsockname()[1]
-        (options.base / "port").write_text(str(options.port), encoding="ascii")
+        # Publish only a complete port number to test runners and capture scripts.
+        pending = options.base / "port.pending"
+        pending.write_text(str(options.port), encoding="ascii")
+        pending.replace(options.base / "port")
         while True:
             sock, _ = listener.accept()
             threading.Thread(target=serve, args=(sock, key, root, options), daemon=True).start()

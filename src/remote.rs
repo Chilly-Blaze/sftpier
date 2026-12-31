@@ -19,6 +19,8 @@ mod jump;
 mod key;
 mod locks;
 mod publication;
+mod walk;
+pub(crate) use walk::check_depth;
 
 pub(crate) use publication::{Stamp, Version};
 
@@ -270,7 +272,7 @@ impl Remote {
             })
             .map_err(|_| failure("传输已取消。"))?;
         loop {
-            transfer::check_stop(stop)?;
+            stop.check()?;
             match answer.recv_timeout(Duration::from_millis(100)) {
                 Ok(choice) => return Ok(choice),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(failure("传输已取消。")),
@@ -519,7 +521,7 @@ impl Remote {
     fn entries_checked(
         &self,
         path: &str,
-        check: &mut impl FnMut() -> Result<()>,
+        check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(Vec<Entry>, usize)> {
         let mut handle = self.sftp.opendir(Path::new(path))?;
         let mut entries = Vec::new();

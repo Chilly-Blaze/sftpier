@@ -20,6 +20,7 @@ use windows_sys::Win32::{
     UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+mod transfer_status;
 #[cfg(feature = "verify-ui")]
 mod verify;
 
@@ -790,15 +791,15 @@ impl App {
                     self.render_directory();
                 }
                 if let Some(progress) = &mut self.progress {
-                    progress.done = progress.count;
-                    progress.bytes = progress.total;
+                    progress.complete();
                 }
                 self.update_progress();
                 self.completed = Some(std::time::Instant::now());
                 if self.dragging_out {
                     self.status("文件已就绪，交由 Windows 复制…", MUTED);
                 } else {
-                    let route = self.progress.as_ref().and_then(|p| p.route).unwrap_or("");
+                    let route =
+                        transfer_status::route(self.progress.as_ref().and_then(|p| p.route));
                     let fallback = self.progress.as_ref().is_some_and(|p| p.detail.is_some());
                     self.status(
                         &if fallback {
@@ -911,16 +912,7 @@ impl App {
         self.transfer_detail = None;
         self.stop = Some(stop);
         self.busy = true;
-        self.progress = Some(Progress {
-            route: None,
-            item: "正在扫描…".into(),
-            bytes: 0,
-            total: 0,
-            done: 0,
-            count: 0,
-            detail: None,
-            cleaning: false,
-        });
+        self.progress = Some(Progress::default());
         self.completed = None;
         self.shown_progress = 0;
         SetWindowLongPtrW(self.progress_bar, GWLP_USERDATA, 0);
@@ -931,37 +923,9 @@ impl App {
     }
 
     unsafe fn update_progress(&self) {
-        if let Some(p) = &self.progress {
-            if p.cleaning {
-                label(self.status, &p.item);
-            } else if self.stop.as_ref().is_some_and(Stop::cancelled) {
-                label(self.status, "正在取消传输…");
-            } else if p.count == 0 || p.item == "打包失败，改用 SFTP" {
-                label(self.status, &p.item);
-            } else if p.detail.is_some() && !p.item.starts_with("打包") {
-                label(
-                    self.status,
-                    &format!("{} / {} · SFTP 回退", bytes(p.bytes), bytes(p.total)),
-                );
-            } else {
-                label(
-                    self.status,
-                    &format!(
-                        "{} / {} · {} / {} · {}",
-                        p.done,
-                        p.count,
-                        bytes(p.bytes),
-                        bytes(p.total),
-                        if p.item.starts_with("打包中转 ·") {
-                            "打包中转"
-                        } else if p.item.starts_with("打包传输 ·") {
-                            "打包传输"
-                        } else {
-                            &p.item
-                        }
-                    ),
-                );
-            }
+        if let Some(progress) = &self.progress {
+            let cancelled = self.stop.as_ref().is_some_and(Stop::cancelled);
+            label(self.status, &transfer_status::message(progress, cancelled));
         }
     }
 

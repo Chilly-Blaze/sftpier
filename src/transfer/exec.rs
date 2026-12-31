@@ -1,10 +1,16 @@
 //! Drive libssh2 exec channels with a progress-based timeout. A stalled
 //! channel must never put the session back into blocking mode during Drop.
-use super::*;
+use super::{Stop, local::valid_windows_leaf};
 use crate::config::Platform;
+use crate::remote::{Remote, Result, failure, join, valid_leaf};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ssh2::{BlockDirections, Channel, ExtendedData, Session};
 use std::os::windows::io::AsRawSocket;
+use std::{
+    io::{self, Read, Write},
+    path::Path,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::Networking::WinSock::{
     POLLRDNORM, POLLWRNORM, WSAGetLastError, WSAPOLLFD, WSAPoll,
 };
@@ -12,6 +18,24 @@ use windows_sys::Win32::Networking::WinSock::{
 pub(super) const IDLE_LIMIT: Duration = Duration::from_secs(120);
 const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 const POLL_MS: i32 = 50;
+
+pub(super) fn quoted(platform: Platform, path: &str) -> Result<String> {
+    match platform {
+        Platform::Linux => Ok(format!("'{}'", path.replace('\'', "'\\''"))),
+        Platform::Windows => {
+            // Windows OpenSSH can use either cmd.exe or PowerShell as its shell.
+            let path = path.strip_prefix('/').unwrap_or(path);
+            if path.is_empty()
+                || !path
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_. :/".contains(c))
+            {
+                return Err(failure("路径需要 SFTP 传输。"));
+            }
+            Ok(format!("\"{path}\""))
+        }
+    }
+}
 
 pub(super) fn windows_remove_command(path: &str, marker: Option<&str>) -> Option<String> {
     // SFTP spells drive paths as /D:/folder. Never resolve a relative path
@@ -72,8 +96,8 @@ pub(crate) fn try_remove_directory(
             "rm",
             format!(
                 "if test -f {}; then rm -rf -- {} 2>&1; else printf skip; fi",
-                archive::quoted(remote.platform, &marker)?,
-                archive::quoted(remote.platform, path)?,
+                quoted(remote.platform, &marker)?,
+                quoted(remote.platform, path)?,
             ),
         ),
         Platform::Windows => {
