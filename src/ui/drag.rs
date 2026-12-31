@@ -66,8 +66,7 @@ impl Drag {
 
 /// The target is registered on the owner thread and revoked in WM_DESTROY.
 pub(super) unsafe fn on_event(hwnd: HWND, event: Event) -> bool {
-    let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
-    let Some(cell) = data.as_ref() else {
+    let Some(cell) = state::get::<App>(hwnd) else {
         return false;
     };
     let Ok(mut app) = cell.try_borrow_mut() else {
@@ -160,8 +159,7 @@ pub(super) unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
     let names = entries.iter().map(|entry| entry.name.clone()).collect();
     let peer_source = source.clone();
     let result = drop_target::drag_files(hwnd, move || {
-        let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
-        let cell = data.as_ref()?;
+        let cell = state::get::<App>(hwnd)?;
         let staged = match Staged::create(&base, entries.iter().map(|entry| entry.name.as_str())) {
             Ok(staged) => staged,
             Err(e) => {
@@ -187,7 +185,7 @@ pub(super) unsafe fn drag_out(hwnd: HWND, cell: &RefCell<App>) {
                 return None;
             }
         }
-        await_staging(hwnd, cell, staged)
+        await_staging(hwnd, &cell, staged)
     });
 
     let mut app = cell.borrow_mut();

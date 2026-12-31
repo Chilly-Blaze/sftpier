@@ -2,6 +2,7 @@
 mod fonts;
 mod grid;
 mod icons;
+mod runs;
 
 use super::{
     View,
@@ -84,7 +85,37 @@ impl View {
             },
             BORDER,
         );
-        let title_right = rect.right - s(32) * BUTTONS.len() as i32 - s(7);
+        self.draw_header(hwnd, dc, rect);
+        let mut body = RECT {
+            left: fonts.left,
+            top: fonts.top,
+            right: rect.right - fonts.left,
+            bottom: rect.bottom - s(5),
+        };
+        if let Some((status, color)) = self.status() {
+            paint_text(dc, &mut body, status, fonts.title, color, DT_WORDBREAK);
+            return;
+        }
+        self.draw_grid(hwnd, dc, rect, body);
+        if let Some(bar) = self.scrollbar(&rect) {
+            let rail = RECT {
+                top: bar.track.top,
+                bottom: bar.track.bottom,
+                ..bar.thumb
+            };
+            let tint = if self.drag.is_some() {
+                ROSE
+            } else {
+                rgb(0xe5, 0xa2, 0xb7)
+            };
+            rounded(dc, rail, s(6), HEADER, HEADER);
+            rounded(dc, bar.thumb, s(6), tint, tint);
+        }
+    }
+
+    unsafe fn draw_header(&self, hwnd: HWND, dc: HDC, rect: RECT) {
+        let s = |n| scale(hwnd, n);
+        let fonts = &self.fonts;
         if let Some(search) = &self.search {
             let right = query_right(hwnd, rect.right);
             let missing = !search.scanning && search.count == 0 && !search.empty();
@@ -123,10 +154,13 @@ impl View {
                     DT_SINGLELINE | DT_VCENTER | DT_CENTER,
                 );
             }
-        } else if title_right >= s(32) {
+            return;
+        }
+        let title_right = rect.right - s(32) * BUTTONS.len() as i32 - s(7);
+        if title_right >= s(32) {
             prompt(dc, hwnd, s(13), s(18));
         }
-        if self.search.is_none() && title_right >= s(77) {
+        if title_right >= s(77) {
             paint_text(
                 dc,
                 &mut RECT {
@@ -140,31 +174,6 @@ impl View {
                 INK,
                 DT_SINGLELINE | DT_VCENTER,
             );
-        }
-        let mut body = RECT {
-            left: fonts.left,
-            top: fonts.top,
-            right: rect.right - fonts.left,
-            bottom: rect.bottom - s(5),
-        };
-        if let Some((status, color)) = self.status() {
-            paint_text(dc, &mut body, status, fonts.title, color, DT_WORDBREAK);
-            return;
-        }
-        self.draw_grid(hwnd, dc, rect, body);
-        if let Some(bar) = self.scrollbar(&rect) {
-            let rail = RECT {
-                top: bar.track.top,
-                bottom: bar.track.bottom,
-                ..bar.thumb
-            };
-            let tint = if self.drag.is_some() {
-                ROSE
-            } else {
-                rgb(0xe5, 0xa2, 0xb7)
-            };
-            rounded(dc, rail, s(6), HEADER, HEADER);
-            rounded(dc, bar.thumb, s(6), tint, tint);
         }
     }
 }

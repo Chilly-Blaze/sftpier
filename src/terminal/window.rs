@@ -2,7 +2,7 @@
 use super::{Fonts, MK_CONTROL, Search, View, draw_button, toolbar::*};
 use crate::{
     config::Profile,
-    win::{child, invalidate, register, scale, text},
+    win::{child, invalidate, register, scale, state, text},
 };
 use std::{cell::RefCell, path::Path, ptr::null_mut};
 use windows_sys::Win32::{
@@ -15,8 +15,7 @@ const CLASS: &str = "SftPier.Terminal";
 
 pub(super) unsafe fn create(hwnd: HWND, profile: &Profile, base: &Path) -> HWND {
     let window = child(hwnd, CLASS, "终端", WS_TABSTOP | WS_CLIPCHILDREN, 0, VIEW);
-    let view = Box::new(RefCell::new(View::new(window, profile, base)));
-    SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(view) as isize);
+    state::attach(window, View::new(window, profile, base));
     window
 }
 
@@ -117,145 +116,126 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         draw_button(&*(lp as *const DRAWITEMSTRUCT));
         return 1;
     }
-    let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<View>;
-    if !data.is_null() && msg == WM_NCDESTROY {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        drop(Box::from_raw(data));
-    } else if let Some(cell) = data.as_ref()
-        && let Ok(mut view) = cell.try_borrow_mut()
-    {
-        match msg {
-            WM_KEYDOWN
-                if (wp == VK_F as usize
-                    && GetKeyState(VK_CONTROL as i32) < 0
-                    && GetKeyState(VK_MENU as i32) >= 0)
-                    || (wp == VK_ESCAPE as usize && view.search.is_some()) =>
-            {
-                drop(view);
-                let command = if wp == VK_ESCAPE as usize {
-                    CLOSE
-                } else {
-                    FIND
-                };
-                SendMessageW(hwnd, WM_COMMAND, command.into(), 0);
-                return 1;
-            }
-            WM_COMMAND => {
-                let focus = view.command(hwnd, wp, lp);
-                drop(view);
-                // SetFocus sends synchronous focus messages back to this window.
-                if let Some(control) = focus {
-                    SetFocus(control);
-                    if wp as u16 == FIND {
-                        SendMessageW(control, EM_SETSEL, 0, -1);
-                    }
+
+    state::route(hwnd, msg, wp, lp, handle)
+}
+
+// Keep calls which can synchronously change focus or capture outside the
+// mutable View borrow. Nested focus messages must see the new state.
+unsafe fn handle(
+    cell: &RefCell<View>,
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> Option<LRESULT> {
+    match msg {
+        WM_COMMAND => {
+            let focus = cell.try_borrow_mut().ok()?.command(hwnd, wp, lp);
+            if let Some(control) = focus {
+                SetFocus(control);
+                if wp as u16 == FIND {
+                    SendMessageW(control, EM_SETSEL, 0, -1);
                 }
-                return 0;
             }
-            WM_ERASEBKGND => return 1,
-            WM_SIZE => {
-                view.resize(hwnd);
-                return 0;
+        }
+        WM_KEYDOWN if search_shortcut(cell, wp) => {
+            let command = if wp == VK_ESCAPE as usize {
+                CLOSE
+            } else {
+                FIND
+            };
+            SendMessageW(hwnd, WM_COMMAND, command.into(), 0);
+            return Some(1);
+        }
+        WM_LBUTTONDOWN => {
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+            cell.try_borrow_mut().ok()?.mouse(hwnd, lp, true);
+            invalidate(hwnd);
+        }
+        WM_LBUTTONUP if GetCapture() == hwnd => {
+            ReleaseCapture();
+        }
+        WM_RBUTTONDOWN if (lp >> 16) as i16 as i32 >= scale(hwnd, 37) => {
+            SetFocus(hwnd);
+            let mut view = cell.try_borrow_mut().ok()?;
+            if view.selected().is_some() {
+                view.copy(hwnd);
+            } else {
+                view.paste(hwnd);
             }
+        }
+        _ => return cell.try_borrow_mut().ok()?.message(hwnd, msg, wp, lp),
+    }
+    Some(0)
+}
+
+unsafe fn search_shortcut(cell: &RefCell<View>, wp: WPARAM) -> bool {
+    match wp as u16 {
+        VK_F => GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(VK_MENU as i32) >= 0,
+        VK_ESCAPE => cell.try_borrow().is_ok_and(|view| view.search.is_some()),
+        _ => false,
+    }
+}
+
+impl View {
+    unsafe fn message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        match msg {
+            WM_ERASEBKGND => return Some(1),
+            WM_SIZE => self.resize(hwnd),
             WM_DPICHANGED_AFTERPARENT => {
-                view.fonts = Fonts::new(hwnd, view.fonts.size);
-                view.resize(hwnd);
+                self.fonts = Fonts::new(hwnd, self.fonts.size);
+                self.resize(hwnd);
                 RedrawWindow(
                     hwnd,
                     std::ptr::null(),
                     null_mut(),
                     RDW_INVALIDATE | RDW_ALLCHILDREN,
                 );
-                return 0;
             }
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
-                view.paint(hwnd, dc);
+                self.paint(hwnd, dc);
                 EndPaint(hwnd, &paint);
-                return 0;
             }
-            WM_PRINTCLIENT => {
-                view.paint(hwnd, wp as HDC);
-                return 0;
-            }
-            WM_TIMER => {
-                view.poll(hwnd);
-                return 0;
-            }
-            WM_GETDLGCODE => return DLGC_WANTALLKEYS as isize,
+            WM_PRINTCLIENT => self.paint(hwnd, wp as HDC),
+            WM_TIMER => self.poll(hwnd),
+            WM_GETDLGCODE => return Some(DLGC_WANTALLKEYS as isize),
             WM_SETFOCUS => {
-                CreateCaret(hwnd, null_mut(), 1, view.fonts.height);
+                CreateCaret(hwnd, null_mut(), 1, self.fonts.height);
                 invalidate(hwnd);
-                return 0;
             }
             WM_KILLFOCUS => {
                 DestroyCaret();
-                view.high_surrogate = None;
+                self.high_surrogate = None;
                 invalidate(hwnd);
-                return 0;
-            }
-            WM_LBUTTONDOWN => {
-                drop(view);
-                SetFocus(hwnd);
-                SetCapture(hwnd);
-                let mut view = cell.borrow_mut();
-                view.mouse(hwnd, lp, true);
-                invalidate(hwnd);
-                return 0;
             }
             WM_MOUSEMOVE if GetCapture() == hwnd => {
-                view.mouse(hwnd, lp, false);
+                self.mouse(hwnd, lp, false);
                 invalidate(hwnd);
-                return 0;
-            }
-            WM_LBUTTONUP if GetCapture() == hwnd => {
-                drop(view);
-                ReleaseCapture();
-                return 0;
             }
             WM_CAPTURECHANGED => {
-                view.drag = None;
+                self.drag = None;
                 invalidate(hwnd);
-                return 0;
             }
-            WM_RBUTTONDOWN if (lp >> 16) as i16 as i32 >= scale(hwnd, 37) => {
-                drop(view);
-                SetFocus(hwnd);
-                let mut view = cell.borrow_mut();
-                if view.selected().is_some() {
-                    view.copy(hwnd);
-                } else {
-                    view.paste(hwnd);
-                }
-                return 0;
-            }
-            WM_MOUSEWHEEL => {
-                view.wheel(hwnd, wp);
-                return 0;
-            }
-            WM_KEYDOWN => return view.key(hwnd, wp as u16) as isize,
-            WM_SYSKEYDOWN if lp & (1 << 29) != 0 && view.alt_navigation(hwnd, wp as u16) => {
-                return 1;
+            WM_MOUSEWHEEL => self.wheel(hwnd, wp),
+            WM_KEYDOWN => return Some(self.key(hwnd, wp as u16) as isize),
+            WM_SYSKEYDOWN if lp & (1 << 29) != 0 && self.alt_navigation(hwnd, wp as u16) => {
+                return Some(1);
             }
             // Let TranslateMessage apply the active layout and Shift. Windows
             // reserves Alt+Space for the window menu and sends AltGr as WM_CHAR.
             WM_CHAR | WM_SYSCHAR
                 if msg == WM_CHAR || (lp & (1 << 29) != 0 && wp != VK_SPACE as usize) =>
             {
-                view.character(hwnd, wp as u16, msg == WM_SYSCHAR);
-                return 0;
+                self.character(hwnd, wp as u16, msg == WM_SYSCHAR);
             }
-            WM_PASTE => {
-                view.paste(hwnd);
-                return 0;
-            }
-            WM_COPY => {
-                view.copy(hwnd);
-                return 0;
-            }
-            _ => {}
+            WM_PASTE => self.paste(hwnd),
+            WM_COPY => self.copy(hwnd),
+            _ => return None,
         }
+        Some(0)
     }
-    DefWindowProcW(hwnd, msg, wp, lp)
 }

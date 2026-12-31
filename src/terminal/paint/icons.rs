@@ -64,71 +64,86 @@ pub(crate) unsafe fn draw_button(item: &DRAWITEMSTRUCT) {
             if pressed { ROSE } else { rgb(0xf8, 0xda, 0xe4) },
         );
     }
+    draw_icon(hwnd, dc, id, x, y, ink);
+}
+
+unsafe fn draw_icon(hwnd: HWND, dc: HDC, id: u16, x: i32, y: i32, ink: u32) {
+    let s = |n| scale(hwnd, n);
     let pen = CreatePen(PS_SOLID, s(1), ink);
     let old = SelectObject(dc, pen);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    if id == FIND {
-        Ellipse(dc, x - s(7), y - s(7), x + s(4), y + s(4));
-        MoveToEx(dc, x + s(2), y + s(2), null_mut());
-        LineTo(dc, x + s(8), y + s(8));
-    } else if id == PREVIOUS || id == NEXT {
-        let dy = if id == PREVIOUS { s(3) } else { -s(3) };
-        MoveToEx(dc, x - s(6), y + dy, null_mut());
-        LineTo(dc, x, y - dy);
-        LineTo(dc, x + s(6), y + dy);
-    } else if id == CLOSE {
-        for dx in [-s(5), s(5)] {
-            MoveToEx(dc, x - dx, y - s(5), null_mut());
-            LineTo(dc, x + dx, y + s(5));
+    match id {
+        FIND => {
+            Ellipse(dc, x - s(7), y - s(7), x + s(4), y + s(4));
+            MoveToEx(dc, x + s(2), y + s(2), null_mut());
+            LineTo(dc, x + s(8), y + s(8));
         }
-    } else if id == COPY_ALL {
-        MoveToEx(dc, x - s(4), y + s(4), null_mut());
-        LineTo(dc, x - s(7), y + s(4));
-        LineTo(dc, x - s(7), y - s(7));
-        LineTo(dc, x + s(3), y - s(7));
-        LineTo(dc, x + s(3), y - s(4));
-        RoundRect(dc, x - s(4), y - s(4), x + s(7), y + s(8), s(3), s(3));
-    } else if id == TRIM {
-        for sign in [-1, 1] {
-            let cy = y + sign * s(4);
-            Ellipse(dc, x - s(8), cy - s(3), x - s(2), cy + s(3));
-            MoveToEx(dc, x - s(3), y + sign * s(2), null_mut());
-            LineTo(dc, x + s(8), y - sign * s(6));
+        PREVIOUS | NEXT => {
+            let dy = if id == PREVIOUS { s(3) } else { -s(3) };
+            MoveToEx(dc, x - s(6), y + dy, null_mut());
+            LineTo(dc, x, y - dy);
+            LineTo(dc, x + s(6), y + dy);
         }
-    } else if id == RESET {
-        Arc(
-            dc,
-            x - s(7),
-            y - s(7),
-            x + s(7),
-            y + s(7),
-            x - s(7),
-            y + s(3),
-            x - s(7),
-            y - s(3),
-        );
-        MoveToEx(dc, x - s(7), y - s(7), null_mut());
-        LineTo(dc, x - s(7), y - s(2));
-        LineTo(dc, x - s(1), y - s(2));
-    } else if id == RIGHT || id == BOTTOM {
-        let edge = RECT {
-            left: x - s(8),
-            right: x + s(8),
-            top: y - s(6),
-            bottom: y + s(6),
-        };
-        RoundRect(dc, edge.left, edge.top, edge.right, edge.bottom, s(3), s(3));
-        let mut inset = edge;
-        InflateRect(&mut inset, -s(2), -s(2));
-        if id == RIGHT {
-            inset.left = x + s(2);
-        } else {
-            inset.top = y + s(1);
+        CLOSE => {
+            for dx in [-s(5), s(5)] {
+                MoveToEx(dc, x - dx, y - s(5), null_mut());
+                LineTo(dc, x + dx, y + s(5));
+            }
         }
-        fill(dc, &inset, ink);
-    } else {
-        MoveToEx(dc, x - s(6), y, null_mut());
-        LineTo(dc, x + s(6), y);
+        COPY_ALL => {
+            MoveToEx(dc, x - s(4), y + s(4), null_mut());
+            LineTo(dc, x - s(7), y + s(4));
+            LineTo(dc, x - s(7), y - s(7));
+            LineTo(dc, x + s(3), y - s(7));
+            LineTo(dc, x + s(3), y - s(4));
+            RoundRect(dc, x - s(4), y - s(4), x + s(7), y + s(8), s(3), s(3));
+        }
+        TRIM => {
+            for sign in [-1, 1] {
+                let cy = y + sign * s(4);
+                Ellipse(dc, x - s(8), cy - s(3), x - s(2), cy + s(3));
+                MoveToEx(dc, x - s(3), y + sign * s(2), null_mut());
+                LineTo(dc, x + s(8), y - sign * s(6));
+            }
+        }
+        RESET => {
+            Arc(
+                dc,
+                x - s(7),
+                y - s(7),
+                x + s(7),
+                y + s(7),
+                x - s(7),
+                y + s(3),
+                x - s(7),
+                y - s(3),
+            );
+            MoveToEx(dc, x - s(7), y - s(7), null_mut());
+            LineTo(dc, x - s(7), y - s(2));
+            LineTo(dc, x - s(1), y - s(2));
+        }
+        RIGHT | BOTTOM => {
+            let edge = RECT {
+                left: x - s(8),
+                right: x + s(8),
+                top: y - s(6),
+                bottom: y + s(6),
+            };
+            RoundRect(dc, edge.left, edge.top, edge.right, edge.bottom, s(3), s(3));
+            let mut inset = edge;
+            InflateRect(&mut inset, -s(2), -s(2));
+            if id == RIGHT {
+                inset.left = x + s(2);
+            } else {
+                inset.top = y + s(1);
+            }
+            fill(dc, &inset, ink);
+        }
+        HIDE => {
+            MoveToEx(dc, x - s(6), y, null_mut());
+            LineTo(dc, x + s(6), y);
+        }
+        _ => {}
     }
     SelectObject(dc, old_brush);
     SelectObject(dc, old);

@@ -10,13 +10,11 @@ use windows_sys::Win32::{
 };
 
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<App>;
     if msg == WM_CREATE {
         configure(hwnd);
         let create = &mut *(lp as *mut CREATESTRUCTW);
         let startup = &mut *create.lpCreateParams.cast::<Option<Startup>>();
-        let app = Box::new(RefCell::new(App::new(hwnd, startup.take().unwrap())));
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
+        state::attach(hwnd, App::new(hwnd, startup.take().unwrap()));
         SetTimer(hwnd, TIMER, 15, None);
         SetTimer(hwnd, POLL, 45, None);
         return 0;
@@ -27,15 +25,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     if msg == WM_DRAWITEM && lp != 0 && paint::draw_item(&*(lp as *const DRAWITEMSTRUCT)) {
         return 1;
     }
-    if !data.is_null() && msg == WM_NCDESTROY {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        drop(Box::from_raw(data));
-    } else if let Some(cell) = data.as_ref()
-        && let Some(result) = dispatch(cell, hwnd, msg, wp, lp)
-    {
-        return result;
-    }
-    DefWindowProcW(hwnd, msg, wp, lp)
+    state::route(hwnd, msg, wp, lp, dispatch)
 }
 
 unsafe fn dispatch(
