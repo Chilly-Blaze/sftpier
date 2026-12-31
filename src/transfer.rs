@@ -39,6 +39,13 @@ impl Stop {
         self.0.cancelled.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn check(&self) -> io::Result<()> {
+        if self.cancelled() {
+            return Err(io::Error::other("传输已取消。"));
+        }
+        Ok(())
+    }
+
     pub fn force(&self) {
         self.cancel();
         self.0.forced.store(true, Ordering::Relaxed);
@@ -638,28 +645,21 @@ fn check_depth(stop: &Stop, depth: usize) -> Result<()> {
 }
 
 pub fn check_stop(stop: &Stop) -> Result<()> {
-    if stop.cancelled() {
-        return Err(failure("传输已取消。"));
-    }
-    Ok(())
+    Ok(stop.check()?)
 }
 
-pub fn stream(
-    input: &mut impl Read,
-    output: &mut impl Write,
+fn stream(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
     stop: &Stop,
-    progress: &mut (impl FnMut(u64) + ?Sized),
+    progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
-    let mut buffer = vec![0u8; 128 * 1024];
-    loop {
-        check_stop(stop)?;
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            return Ok(());
-        }
-        output.write_all(&buffer[..n])?;
-        progress(n as u64);
-    }
+    Ok(crate::file_io::copy(
+        input,
+        output,
+        &|| stop.check(),
+        &mut |block| progress(block.len() as u64),
+    )?)
 }
 
 #[cfg(test)]

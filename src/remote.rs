@@ -18,6 +18,9 @@ use std::{
 mod jump;
 mod key;
 mod locks;
+mod publication;
+
+pub(crate) use publication::{Stamp, Version};
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -244,14 +247,6 @@ impl Remote {
             mode,
             OpenType::File,
         )?)
-    }
-
-    pub(crate) fn exists(&self, path: &str) -> Result<bool> {
-        match self.sftp.lstat(Path::new(path)) {
-            Ok(_) => Ok(true),
-            Err(e) if is_missing(&e) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
     }
 
     pub(crate) fn upload_conflict(

@@ -3,8 +3,7 @@
 use super::{CollisionChoice, Created, Remote, Result, Stop, check_stop, failure, join};
 use crate::{
     config::Platform,
-    editor::{atomic_replace, digest_with_stop, inspect},
-    remote::require_leaf,
+    remote::{Version, require_leaf},
     storage::unique_id,
 };
 use std::{
@@ -15,10 +14,8 @@ use std::{
 
 #[derive(PartialEq, Eq)]
 pub(super) struct UploadVersion {
-    modified: Option<u64>,
-    size: Option<u64>,
+    version: Version,
     pub mode: Option<u32>,
-    hash: [u8; 32],
 }
 
 fn snapshot(
@@ -27,12 +24,9 @@ fn snapshot(
     stat: &ssh2::FileStat,
     stop: &Stop,
 ) -> Result<UploadVersion> {
-    let input = remote.sftp.open(Path::new(path))?;
     Ok(UploadVersion {
-        modified: stat.mtime,
-        size: stat.size,
+        version: remote.version(path, Some(stat), &|| stop.check())?,
         mode: stat.perm.map(|p| p & 0o777),
-        hash: digest_with_stop(input, Some(stop))?,
     })
 }
 
@@ -65,7 +59,7 @@ pub(super) fn destination(
         let before = {
             // Release the snapshot lock before waiting for the user.
             let _snapshot = remote.locks()?.read_file(&target).lock()?;
-            match inspect(remote, &target)? {
+            match remote.inspect(&target)? {
                 None if !reserved => {
                     names.insert(id);
                     return Ok((target, None));
@@ -107,7 +101,8 @@ pub(super) fn publish(
 ) -> Result<()> {
     for (index, (stage, item)) in pending.iter().enumerate() {
         check_stop(stop)?;
-        let current = inspect(remote, &item.target)?
+        let current = remote
+            .inspect(&item.target)?
             .filter(|s| s.is_file())
             .map(|stat| snapshot(remote, &item.target, &stat, stop))
             .transpose()?;
@@ -118,7 +113,7 @@ pub(super) fn publish(
             )));
         }
         check_stop(stop)?;
-        if let Err(e) = atomic_replace(&remote.session, stage, &item.target) {
+        if let Err(e) = remote.replace(stage, &item.target) {
             return Err(failure(format!(
                 "无法覆盖 {}，已完成 {index} 个替换。{e}",
                 item.target

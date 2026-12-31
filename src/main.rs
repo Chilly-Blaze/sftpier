@@ -4,6 +4,7 @@ mod config;
 mod dialog;
 mod drop_target;
 mod editor;
+mod file_io;
 mod monitor;
 mod remote;
 mod storage;

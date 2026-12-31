@@ -3,7 +3,6 @@ use super::*;
 use crate::{config::Platform, remote::require_leaf, storage::unique_id};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use ssh2::RenameFlags;
 use std::{os::windows::io::AsRawHandle, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::ERROR_NO_DATA,
@@ -594,10 +593,7 @@ fn publish(remote: &Remote, plan: &Plan, stage: &str, target: &str) -> Result<()
         if remote.exists(to)? {
             return Err(failure(format!("目标已存在：{to}")));
         }
-        remote
-            .sftp
-            .rename(Path::new(from), Path::new(to), Some(RenameFlags::empty()))?;
-        Ok(())
+        remote.publish_new(from, to)
     };
     let mut published: Vec<(String, String)> = Vec::new();
     for root in plan.roots() {

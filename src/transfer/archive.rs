@@ -3,7 +3,6 @@
 use super::exec::Exec;
 use super::*;
 use crate::{config::Platform, remote::parent, storage::unique_id};
-use ssh2::RenameFlags;
 use std::{
     collections::BTreeMap,
     io::{BufReader, BufWriter},
@@ -45,12 +44,7 @@ pub(super) fn try_stream(
             } else {
                 let publish = check_stop(stop).and_then(|()| {
                     let name = dest.rsplit('/').next().unwrap();
-                    remote.sftp.rename(
-                        Path::new(&join(&stage, name)),
-                        Path::new(dest),
-                        Some(RenameFlags::empty()),
-                    )?;
-                    Ok(())
+                    remote.publish_new(&join(&stage, name), dest)
                 });
                 if let Err(e) = publish {
                     clean_remote(remote, &stage, stop, e.as_ref(), progress, report)?;
